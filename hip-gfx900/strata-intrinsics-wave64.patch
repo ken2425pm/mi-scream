@@ -1,0 +1,12 @@
+--- a/include/strata/hip_compat/intrinsics.hpp
++++ b/include/strata/hip_compat/intrinsics.hpp
+@@ -138,7 +138,8 @@
+ 
+ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
+     require_full_wave_mask(mask);
+-    return static_cast<unsigned>(__ballot(predicate));
++    // wave64 (gfx9): each 32-lane half gets its own half of the ballot (wave32: lane_id & 32 == 0, unchanged)
++    return static_cast<unsigned>(__ballot(predicate) >> (__lane_id() & 32));
+ }
+ 
+ }  // namespace strata::hip_compat

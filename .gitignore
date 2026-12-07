@@ -1,0 +1,10 @@
+# build/ (P100), build-32g/, build-q35/, build-gfx900/, build-gfx900-q35/
+/build/
+/build-*/
+# third_party/llama.cpp is vendored (the pinned ggml headers): keep it tracked
+__pycache__/
+*.pyc
+/my-profile*.json
+/results*.json
+/models/
+*.gguf

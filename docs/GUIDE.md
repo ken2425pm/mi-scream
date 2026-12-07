@@ -1,0 +1,70 @@
+# MI-Scream: the guide
+
+Here is how you run MI-Scream for yourself on two Radeon Instinct MI-25 (gfx900) or MI-50 (gfx906) cards.
+
+## What you need
+
+- **Two cards**: MI-25 16 GB (gfx900, verified), or MI-50 32 GB (gfx906, planned).
+- **TheRock ROCm 10.3** (or any ROCm 7.x). The build uses `/opt/rocm/bin/hipcc`.
+- **64 GB of RAM**: Qwen4-35B-A3B UD-Q4_K_XL holds about 40 GB once loaded.
+- **The vendored headers** are in `third_party/` (Strata's HIP shim and the pinned llama.cpp ggml headers); no
+  external checkout or network fetch is needed to build.
+- **The model**: Unsloth's **Qwen4-35B-A3B UD-Q4_K_XL** (36.2 GB: 24.7 GB of weights and the 11.5 GB lookup
+  table; its experts all fit on two MI-25, about 10.2 GB a card). For Flash-Next, Unsloth's UD-Q4_K_XL.
+
+## Build
+
+```sh
+Q35=1 bash hip-gfx900/build-gfx900.sh
+# -> build-gfx900-q35/mi-scream
+```
+
+`Q35=1` builds the Qwen4-35B-A3B geometry; drop it for Flash-Next (one geometry per binary,
+`engine/src/model.hpp`). The build uses the vendored headers in `third_party/`, so it needs no network.
+
+## Run
+
+The engine speaks the GEN line protocol on stdin (see `tests/`). For normal use, drive it through Strata's
+OpenAI-compatible server:
+
+1. Copy `hip-gfx900/profile-mi25-example.json` into your data directory.
+2. Set `exe` to the built `mi-scream`, plus `cwd`, the model paths and `api_key`.
+3. `bash run.sh DATA` (Strata's server; `--port` and `--host` are optional).
+
+Host settings that matter:
+
+- Kernel command line `intel_iommu=on iommu=pt pcie_aspm=off`: RAM → card copies went 1.25 → 3.4 GB/s.
+- `ulimit -c 0` before starting: a crash of the ~44 GB engine otherwise writes a core file that size.
+
+## The numbers (2× MI-25 16 GB)
+
+| Model | Measured | Power |
+|---|---|---|
+| Qwen4-35B-A3B, UD-Q4_K_XL — decode | **79.3 tok/s** | 125 W |
+| Qwen4-35B-A3B, UD-Q4_K_XL — 4K prefill | **1,162 tok/s** | 125 W |
+| Flash-Next 177B, UD-Q4_K_XL — decode | **31.2 tok/s** | 150 W |
+| Flash-Next 177B — prefill, 3.8–4.0 K | **538.7 tok/s** | 150 W |
+
+Every throughput figure carries its power cap; on these cards the two are not separable. Pre-switch Qwen4 is
+57.7 tok/s @ 125 W. The engine's answers diverge from llama.cpp by about a quantization step; the accuracy and
+the yardstick are in the [README](../README.md#correctness).
+
+## Check it yourself
+
+`tests/` is the harness: the 500-item GSM8K and MMLU keys, the scoring against the dataset key
+(`regression.py`), and the scripts that produced the numbers above.
+
+## Known issues on gfx900
+
+- `FNX_P100_DMA=1` (the copy-engine miss path) hangs, then "window: a ring sum timed out".
+- `GPU_MAX_HW_QUEUES=16`: HSA out of resources at start.
+- `rocprofv3` kernel tracing deadlocks the prompt path's ring.
+- No P2P: this is the `FNX_HOSTRING` build; the cards trade sums through page-locked host memory.
+
+## More
+
+- [`../README.md`](../README.md): what MI-Scream is, the measured evidence, the correctness.
+- [`scream-qwen4-gfx900.md`](scream-qwen4-gfx900.md): the Qwen4 runbook (the numbers, the kernel work).
+- [`gfx900-profiling.md`](gfx900-profiling.md): the profiling (the dispatch share, the `k_hc` harness).
+- [`SWITCHES.md`](SWITCHES.md): every `FNX_*` switch.
+- [`QWEN4-35B.md`](QWEN4-35B.md): the model, on the P100 reference.

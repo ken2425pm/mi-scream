@@ -1,0 +1,101 @@
+# MI-Scream
+
+**Scream's split MoE engine for AMD Radeon Instinct MI-25 (gfx900) and MI-50 (gfx906).**
+
+A HIP port of [Scream-P100](https://github.com/Megla123/Scream-P100)'s two-card split engine: every layer split
+across two cards, the experts resident in HBM, the cards' sums meeting in pinned host memory. It runs
+**Qwen4-35B-A3B** and **Qwen3.8 Flash-Next 177B** on 2017-era AMD server cards.
+
+![MI-Scream on 2x MI-25: Qwen4-35B-A3B decode 79.3 tok/s @ 125 W, 4K prefill 1,162 tok/s @ 125 W](hip-gfx900/mi25-scream-results.png)
+
+| Model, 2x MI-25 16 GB                  | Measured        | Power | Note                                                       |
+| -------------------------------------- | --------------- | ----- | ---------------------------------------------------------- |
+| Qwen4-35B-A3B, UD-Q4_K_XL — decode     | **79.3 tok/s**  | 125 W | `FNX_ROWS_W`+`FNX_FOLD_ALL`; 57.7 tok/s @ 125 W pre-switch |
+| Qwen4-35B-A3B, UD-Q4_K_XL — 4k prefill | **1,162 tok/s** | 125 W |                                                            |
+| Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
+| Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
+
+The original gfx900 port (bicktwister) reported 26–27 tok/s writing and ~368 tok/s prefill at a **120 W** cap on
+their machine; the rows above are the 2026-12-05 matched A/B at **150 W** and the Qwen4 work at **125 W**.
+Throughput is always quoted with the power cap it was measured at; on these cards the two are not separable.
+
+## Status
+
+- **gfx900 (MI-25): verified.** Two MI-25 16 GB, TheRock ROCm 10.3, on PER720.
+- **gfx906 (MI-50): planned.** Same wave64 family; the next target.
+- **Experimental.** Tested on one machine. Every AMD-specific change is behind `FNX_HIP`; the CUDA/P100 build is unchanged.
+
+## Why MI-Scream
+
+MI-25 and MI-50 are 16/32 GB HBM2 cards with 484/1024 GB/s of bandwidth that ROCm's official support has largely
+left behind. Scream's split engine keeps the experts resident and splits every layer across the cards, which is
+what lets a 35B MoE fit and run at these rates.
+
+On Qwen4 the MI-25 pair decodes at **0.397x** the P100's rate at 125 W (57.7 vs 145.2 tok/s). The HBM ratio is
+**0.661x** (484 vs 732 GB/s), so the card sits at **60 % of its bandwidth line** — and that 40 % gap is **not**
+hardware. The kernel trace says where the time goes (current build, 81.1 tok/s traced / 79.3 unprofiled):
+
+| family | share | what it is |
+|---|---:|---|
+| `k_hc` | 30.2 % | hyper-connections (a wave64 kernel redesign) |
+| `k_q8s` | 29.7 % | Q8_0 dense matvecs |
+| `k_moe_rows_w` | 11.6 % | expert rows (`FNX_ROWS_W`) |
+| `k_ring` | 6.9 % | cross-card sum through pinned host |
+| `k_router_route` | 5.1 % | top-8 selection |
+
+The `k_hc` re-partition is the measured proof: `H_RG` 2→4, `H_TPRU` 16→8, a **320-thread block** (84 VGPRs with
+116 B/lane spilled at 544 threads; 128 VGPRs and zero spill at 320) took the kernel **117.9 → 61.9 µs at T=3**
+(−47 %) and decode **+16.5 % (79.3 tok/s)** on the same cards. The Q8_0 dense path is the next lever, and the most
+promising: gfx900 has the DP4A int8 dot product and the P100 has none, so that ratio is winnable. Prefill is
+clock-bound at the cap (1,521 → 1,109 tok/s for a 150 → 125 W cut, at 1,280–1,310 MHz of 1,500), so prompt work is
+kernel shape and clocks, not bandwidth.
+
+The ceiling is HBM bandwidth; closing the 40 % between 0.397x and that line is kernel work, not a hardware wall.
+
+## Correctness
+
+The engine is scored against the **dataset key**, not against another engine's answers, on the full 500-item
+GSM8K and 500-item MMLU sets:
+
+| Qwen4-35B-A3B, UD-Q4_K_XL | GSM8K | MMLU |
+|---|---|---|
+| MI-Scream | 409/500 (81.8 %) | 406/500 (81.2 %) |
+| llama.cpp, same cards, same quant | 420/500 (84.0 %) | 410/500 (82.0 %) |
+
+The engine's answers diverge from llama.cpp by about a quantization step (Q4→Q8 moves ~5 % of MMLU answers; the
+engine moves ~4–6 %), and the divergence does not shrink at Q8_0 — it is intrinsic to the kernels, not an
+interaction with the coarse weights. The harness lives in [`tests/`](tests/).
+
+## Build
+
+TheRock ROCm 10.3 (or any ROCm 7.x; see [`hip-gfx900/README-gfx900.md`](hip-gfx900/README-gfx900.md)):
+
+```sh
+# Qwen4-35B-A3B geometry (FNX_Q35=1)
+Q35=1 bash hip-gfx900/build-gfx900.sh
+# -> build-gfx900-q35/mi-scream
+
+# Flash-Next geometry (default)
+bash hip-gfx900/build-gfx900.sh
+# -> build-gfx900/mi-scream
+```
+
+The Strata and llama.cpp headers are vendored in `third_party/`; a clone is all you need to build.
+
+One geometry per binary (`engine/src/model.hpp`). The CUDA/P100 path (`build.sh`, CMake) still builds `mi-scream-{2,3,4}`
+for 2/3/4 cards; it is upstream's and is not the gfx900 path.
+
+## Lineage
+
+Strata v0.2.10's `src/split/` → sFNX (John Fink) → [Scream-P100](https://github.com/Megla123/Scream-P100) (Megla123,
+the Tesla P100 port) → [Scream-GFX900](https://github.com/bicktwister/Scream-GFX900) (bicktwister, the gfx900/MI25
+port) → **MI-Scream** (the Qwen4-35B-A3B and gfx906 work, and the correctness harness). MIT throughout; see
+[`NOTICE.md`](NOTICE.md), [`LINEAGE.md`](LINEAGE.md), and [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
+
+And thank you to everyone else this builds on — llama.cpp and ggml, AMD and the TheRock ROCm stack, the model
+authors, and the people whose ideas are in these kernels. See [`CREDITS.md`](CREDITS.md).
+
+## Not affiliated with AMD
+
+MI-Scream is an independent project. "Radeon Instinct", "MI-25" and "MI-50" are AMD trademarks, used here only to
+say what the software runs on.

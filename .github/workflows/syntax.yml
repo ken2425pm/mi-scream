@@ -1,0 +1,38 @@
+# Checks that need no GPU. The engine builds themselves need the cards: hip-gfx900/build-gfx900.sh on gfx900/gfx906,
+# build.sh on the P100 reference path.
+name: syntax
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shell syntax
+        run: |
+          set -e
+          for f in build.sh run.sh setup.sh hip-gfx900/build-gfx900.sh scripts/*.sh engine-inkling2/*.sh; do
+            echo "bash -n $f"
+            bash -n "$f"
+          done
+
+      - name: python syntax
+        run: python3 -m py_compile scripts/*.py profile/*.py tests/*.py tune/*.py bench/*.py
+
+      - name: vendored headers are present (a clone builds with no external checkout)
+        run: |
+          set -e
+          test -f third_party/llama.cpp/ggml/src/ggml-cuda/vecdotq.cuh
+          test -d third_party/strata/include/strata/hip_compat
+          grep -q 3cf03257f219afbe7334045ff7c6a06ac68c627d third_party/ggml/VERSION.txt
+
+      - name: the root scripts name the engine mi-scream
+        run: |
+          if grep -n "strata-split-2" build.sh run.sh setup.sh CMakeLists.txt; then
+            echo "::error::the root scripts must name the engine mi-scream (or mi-scream-2 in the CMake family)"
+            exit 1
+          fi
