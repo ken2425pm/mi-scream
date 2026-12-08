@@ -4,17 +4,16 @@
 #
 # On gfx900 (and, when it lands, gfx906/MI-50) the model files are the same, but the build is build.sh
 # and the run config is hip-gfx900/profile-mi25-example.json (README-gfx900.md, docs/GUIDE.md). This script's own engine
-# paths and card detection are the P100 ones; its model download and Strata-server steps are shared.
+# paths and card detection are the P100 ones; its model check and Strata-server steps are shared (the server
+# ships vendored in third_party/strata, so nothing is cloned or downloaded here).
 #
-#   DATA/strata-v0.2.9    Strata's server and tools at v0.2.9, with their Python environment (.venv)
-#   DATA/models           the model's two IQ3_S shards (or with --model q4_k_xl the four UD-Q4_K_XL parts, or with --model edge0
-#                         Edge0's four files in edge0-145b/ and the IQ3_S's second shard, or with --model qwen4_35b
-#                         Qwen4-35B-A3B's two UD-Q4_K_XL shards) and the picture projector (85 GB, 112 GB, 87 GB, or 36 GB
-#                         without one), checked against SHA-256
+#   DATA/strata-v0.2.9   (replaced) the OpenAI-compatible server is vendored in the repo, third_party/strata/
+#   DATA/models           the model's files (--model picks which); setup.sh only checks they are present, by size —
+#                         run download-models.sh to fetch them, or --model-file to use one merged GGUF
 #   DATA/prep/tokenizer   the tokenizer folder, from the GGUF's metadata (Strata's tools/strata_tokenizer.py)
 #   DATA/prep/mtp-rt      the MTP draft layer: 5.2 GB read from Qwen's checkpoint and packed (Strata's tools/mtp_*.py); not for
 #                         Qwen4-35B-A3B, whose draft layer is in its GGUF
-#   DATA/strata-v0.2.9/build-vision/bin/strata-vision   the picture encoder (not with --no-pictures)
+#   third_party/strata/build-vision/bin/strata-vision   the picture encoder (not with --no-pictures)
 #   DATA/profile.json     the run config (profile/fill_profile.py); an existing one is kept
 #
 # A step whose result is already there is skipped, so after an interruption it is simply run again.
@@ -40,10 +39,11 @@
 #                    options below that change the profile only --no-pictures; docs/QWEN4-35B.md)
 #   --engine E       for --model qwen4_35b: split (default), mi-scream-2; q4e: our own engine for several conversations at once
 #                    (run 'bash engine-q4e/build.sh' first; four at a time, no pictures; docs/Q4E.md). The other models: split only
-#   --models DIR     the model files somewhere else (for example already downloaded); missing ones are downloaded there
-#   --strata DIR     an existing Strata server checkout at v0.2.9 (its serve/server.py and tools/) instead of
-#                    DATA/strata-v0.2.9; the server is the OpenAI-compatible front end, not the engine
-#   --no-pictures    no projector download, no encoder build, a profile without pictures
+#   --models DIR     the model files somewhere else; setup.sh only checks they are there (it never downloads)
+#   --model-file F   one merged GGUF as the model (e.g. Qwen4-35B-A3B-UD-Q4_K_XL.gguf), instead of the shard names
+#   --strata DIR     another Strata server tree (its serve/server.py and tools/) instead of the vendored
+#                    third_party/strata; the server is the OpenAI-compatible front end, not the engine
+#   --no-pictures    no projector, no encoder build, a profile without pictures
 #   --pictures-gpu   the picture encoder on the first of the two cards only while pictures come (the engine's --vram-elastic;
 #                    docs/GUIDE.md, "Pictures on a card"): a 4K picture in seconds instead of on the CPU, each card lends
 #                    1.6 GiB of expert slots while the encoder runs. The default 96 GB mode only
@@ -77,13 +77,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 say() { echo "setup.sh: $*"; }
 die() { echo "setup.sh: $*" >&2; exit 1; }
 
-STRATA_REPO=https://github.com/Niko1221/Strata.git
-STRATA_TAG=v0.2.9
-STRATA_COMMIT=c62d5e3a15b40ea51c96aae9e8d36928965f53ab
-ISTA=https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09   # Strata's pin
-UNSLOTH=https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/084c631ac221016019d6e0a863afe92d90edd3b0/UD-Q4_K_XL
-EDGE0=https://huggingface.co/Edge0/Edge0-145B-NVFP4/resolve/cf9b3679e7da201a658a694e1730607193f2b032
-QWEN4=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL
+# the server ships vendored: third_party/strata (Strata v0.2.9, commit c62d5e3); see third_party/strata/README.md
+# model files come from download-models.sh; setup.sh only checks for them and never downloads anything
 IQ3_S=(Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf)
 Q4_K_XL=(Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf
          Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf)
@@ -98,31 +93,19 @@ declare -A SIZE=([${IQ3_S[0]}]=54817524224 [${IQ3_S[1]}]=28800138432
                  [${EDGE0_FILES[0]}]=5991569248 [${EDGE0_FILES[1]}]=47563800576 [${EDGE0_FILES[2]}]=3743416320 [${EDGE0_FILES[3]}]=98304
                  [${QWEN4_FILES[0]}]=24719106144 [${QWEN4_FILES[1]}]=11520258240
                  [$MMPROJ]=907543008 [$QWEN4_MMPROJ]=899283200)
-declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3
-                [${IQ3_S[1]}]=316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113
-                [${Q4_K_XL[0]}]=acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858
-                [${Q4_K_XL[1]}]=45792ae869072d8229384c51c7c73dd959e191505252b41dd71852d9746f5ce4
-                [${Q4_K_XL[2]}]=8c76e79d444b16a663d9c8db54e585ed3b1da13eebd2619c37b0c355da803c82
-                [${Q4_K_XL[3]}]=5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36
-                [${EDGE0_FILES[0]}]=ab49fbe7590cdcda45d7a2bcae4be0bd42c6a70b951d594a00eb158d7df0b72f
-                [${EDGE0_FILES[1]}]=a39b0c127983b85d07326c8bad49260d6b475293b46e4166428c91a765ee593a
-                [${EDGE0_FILES[2]}]=fbb25caaa0dcf45ef62f1a4945dcf98a53a166934a3b461b166fbafa831d87ca
-                [${EDGE0_FILES[3]}]=ce9b4a20b92c5c866e65d84a3884c104986522471cf11cc5f797a153affbcc06
-                [${QWEN4_FILES[0]}]=c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8
-                [${QWEN4_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
-                [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
-                [$QWEN4_MMPROJ]=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6)
+declare -A SHA=()   # the downloader (download-models.sh) verifies the SHA-256; setup.sh checks the size only
 
-[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--check]"
+[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--model-file GGUF] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s ENGINE=split MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU=''
+MODEL=iq3_s ENGINE=split MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU='' MODEL_FILE=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
              case "$MODEL" in iq3_s|q4_k_xl|edge0|qwen4_35b) ;; *) die "--model: iq3_s, q4_k_xl, edge0 or qwen4_35b" ;; esac; shift 2 ;;
     --engine) ENGINE=${2:?--engine split or q4e}; case "$ENGINE" in split|q4e) ;; *) die "--engine: split or q4e" ;; esac; shift 2 ;;
     --models) MODELS=${2:?--models DIR}; shift 2 ;;
+    --model-file) MODEL_FILE=${2:?--model-file GGUF}; shift 2 ;;
     --strata) STRATA=${2:?--strata DIR}; shift 2 ;;
     --no-pictures) PICTURES=0; shift ;;
     --pictures-gpu) PICTURES_GPU=1; shift ;;
@@ -157,7 +140,7 @@ fi
 abspath() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 DATA=$(abspath "$DATA")
 MODELS=$(abspath "${MODELS:-$DATA/models}")
-STRATA=$(abspath "${STRATA:-$DATA/strata-v0.2.9}")
+STRATA=$(abspath "${STRATA:-$HERE/third_party/strata}")   # vendored server: serve/, strata_control/, strata_cli/, tools/
 PREP=$DATA/prep
 EXE=$HERE/build-gfx900/mi-scream
 BUILD_CMD="bash build.sh"
@@ -168,11 +151,7 @@ elif [ "$MODEL" = qwen4_35b ]; then   # Qwen4-35B-A3B's geometry is compiled in:
 fi
 GG=${GG:-$HERE/third_party/llama.cpp}   # the vendored ggml headers (the build needs nothing else)
 GGUF_PY=${GGUF_PY:-$GG/gguf-py}         # llama.cpp's gguf-py, which Strata's tokenizer and MTP tools import
-declare -A URL=([$MMPROJ]=$ISTA/$MMPROJ [$QWEN4_MMPROJ]=${QWEN4%/*}/$QWEN4_MMPROJ)
-for f in "${IQ3_S[@]}"; do URL[$f]=$ISTA/IQ3_S/$f; done   # the shards sit in the IQ3_S folder at this revision (found by Kenzu)
-for f in "${Q4_K_XL[@]}"; do URL[$f]=$UNSLOTH/$f; done
-for f in "${EDGE0_FILES[@]}"; do URL[$f]=$EDGE0/${f#edge0-145b/}; done
-for f in "${QWEN4_FILES[@]}"; do URL[$f]=$QWEN4/$f; done
+
 case $MODEL in
   iq3_s) NEEDED=("${IQ3_S[@]}") ;;
   q4_k_xl) NEEDED=("${Q4_K_XL[@]}") ;;
@@ -182,6 +161,12 @@ esac
 NEXTN=0   # the draft layer inside the model's GGUF (Qwen4-35B-A3B's blk.40), not prepared from Qwen's checkpoint
 [ "$MODEL" = qwen4_35b ] && NEXTN=1
 SHARD1=${NEEDED[0]}
+NATIVE=$MODELS/$SHARD1
+if [ -n "$MODEL_FILE" ]; then   # a single merged GGUF: one file, nothing to fetch
+  MODEL_FILE=$(abspath "$MODEL_FILE")
+  [ -f "$MODEL_FILE" ] || die "no $MODEL_FILE (--model-file)"
+  NEEDED=() ; NATIVE=$MODEL_FILE ; SHARD1=$(basename "$MODEL_FILE")
+fi
 [ "$MODEL" = qwen4_35b ] && MMPROJ=$QWEN4_MMPROJ
 [ "$PICTURES" = 1 ] && NEEDED+=("$MMPROJ")
 TODO=0
@@ -195,7 +180,7 @@ if [ ! -d "$GGUF_PY/gguf" ]; then   # Strata's tokenizer and MTP tools import gg
   if [ "$CHECK" = 1 ]; then todo "llama.cpp's gguf-py at $GGUF_PY (Strata's tokenizer and MTP tools import it; set GGUF_PY)"
   else die "no $GGUF_PY/gguf: set GGUF_PY=<llama.cpp checkout>/gguf-py (the engine build itself needs only the vendored headers)"; fi
 fi
-for t in git curl sha256sum python3; do command -v $t >/dev/null || die "$t is needed"; done
+command -v python3 >/dev/null || die "python3 is needed"
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || die "Python 3.10 or newer is needed"
 if grep -qs '^STRATA_SPLIT_PF_JOB:[A-Z]*=64$' "$HERE/build/CMakeCache.txt"; then
   say "note: this engine was built with prompt-path jobs of 64 rows; one built with the current 'bash build.sh' (96 rows) reads long prompts faster (README, \"Build\")"
@@ -278,31 +263,22 @@ if [ "$need" -gt 0 ]; then
   done
 fi
 
-# ------------------------------------------------------------------ Strata v0.2.9 and its Python environment
-strata_ok() { git -C "$STRATA" rev-parse -q --verify HEAD >/dev/null 2>&1; }
-if strata_ok && [ -f "$STRATA/.venv/.setup-ok" ]; then
+# ------------------------------------------------------------------ Strata's server (vendored) and its Python environment
+[ -f "$STRATA/serve/server.py" ] || die "no $STRATA/serve/server.py: pass --strata DIR (the server ships with the repo, in third_party/strata)"
+if [ -f "$STRATA/.venv/.setup-ok" ]; then
   ok "Strata at $STRATA"
 elif [ "$CHECK" = 1 ]; then
-  todo "Strata $STRATA_TAG into $STRATA, and its .venv"
+  todo "Strata's Python environment at $STRATA (python3 -m venv, pip -r requirements.txt)"
 else
-  if ! strata_ok; then
-    [ ! -e "$STRATA" ] || [ -z "$(ls -A "$STRATA")" ] || die "$STRATA exists and is not a git checkout"
-    say "cloning Strata $STRATA_TAG into $STRATA"
-    git clone -q --depth 1 --branch "$STRATA_TAG" "$STRATA_REPO" "$STRATA"
-  fi
   say "Strata's Python environment"
   python3 -m venv "$STRATA/.venv"
   "$STRATA/.venv/bin/pip" install -q -r "$STRATA/requirements.txt"
   touch "$STRATA/.venv/.setup-ok"
 fi
-if strata_ok; then
-  head=$(git -C "$STRATA" rev-parse HEAD)
-  [ "$head" = "$STRATA_COMMIT" ] || die "$STRATA is at $head, not Strata $STRATA_TAG ($STRATA_COMMIT)"
-fi
 # Qwen4-35B-A3B's chat template and reasoning-effort words in Strata's server (engine-q35/serve_qwen4.py: behind the config's
 # "family": "qwen4", so the same checkout still serves Flash-Next as before), and its pre-tokenizer in the picture encoder
 if [ "$MODEL" = qwen4_35b ]; then
-  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h"; then
+  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py"; then
     ok "Strata's server knows Qwen4"
   elif [ "$CHECK" = 1 ]; then
     todo "teach Strata's server Qwen4's template (engine-q35/serve_qwen4.py)"
@@ -311,45 +287,17 @@ if [ "$MODEL" = qwen4_35b ]; then
   fi
 fi
 
-# ------------------------------------------------------------------ the model files
-verified() {   # name: already checked at this size and time
-  local f=$MODELS/$1
-  grep -qxF "$1 $(stat -L -c '%s %Y' "$f")" "$MODELS/.verified" 2>/dev/null
-}
-check_sha() {   # name path: the file's SHA-256 against the table (a few minutes for a shard)
-  say "checking $1 (SHA-256)"
-  [ "$(sha256sum "$2" | cut -d' ' -f1)" = "${SHA[$1]}" ]
-}
+# ------------------------------------------------------------------ the model files (download-models.sh fetches them; here we only check)
+MISSING=()
 for f in "${NEEDED[@]}"; do
   p=$MODELS/$f
-  if [ -f "$p" ] && [ "$(stat -L -c %s "$p")" = "${SIZE[$f]}" ] && verified "$f"; then
-    ok "$f"
-    continue
-  fi
-  if [ "$CHECK" = 1 ]; then
-    if [ -f "$p" ]; then todo "check $p"; else todo "download $f ($(gb "${SIZE[$f]}"))"; fi
-    continue
-  fi
-  mkdir -p "$(dirname "$p")"
-  if [ ! -f "$p" ]; then
-    part=$p.part
-    if [ "$(stat -L -c %s "$part" 2>/dev/null || echo 0)" != "${SIZE[$f]}" ]; then
-      say "downloading $f ($(gb "${SIZE[$f]}")) from ${URL[$f]%/*}"
-      auth=()
-      [ -n "${HF_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $HF_TOKEN")
-      curl -L --fail --retry 5 --retry-delay 20 -C - ${auth[@]+"${auth[@]}"} -o "$part" \
-        "${URL[$f]}" || die "download of $f failed (run again to resume)"
-    fi
-    [ "$(stat -L -c %s "$part")" = "${SIZE[$f]}" ] || die "$part has $(stat -L -c %s "$part") bytes, not ${SIZE[$f]}"
-    check_sha "$f" "$part" || die "$part does not match its SHA-256; delete it and run again"
-    mv "$part" "$p"
-  else
-    [ "$(stat -L -c %s "$p")" = "${SIZE[$f]}" ] || die "$p has $(stat -L -c %s "$p") bytes, not ${SIZE[$f]}"
-    check_sha "$f" "$p" || die "$p does not match its SHA-256 (delete it to download it again)"
-  fi
-  echo "$f $(stat -L -c '%s %Y' "$p")" >> "$MODELS/.verified"
-  ok "$f"
+  if [ -f "$p" ] && [ "$(stat -L -c %s "$p")" = "${SIZE[$f]}" ]; then ok "$f"; continue; fi
+  MISSING+=("$f")
+  if [ "$CHECK" = 1 ]; then todo "model file $f ($(gb "${SIZE[$f]}")) in $MODELS"; fi
 done
+if [ "${#MISSING[@]}" -gt 0 ] && [ "$CHECK" = 0 ]; then
+  die "missing in $MODELS: ${MISSING[*]}. Fetch them with: bash $HERE/download-models.sh --model $MODEL --models $MODELS"
+fi
 
 # ------------------------------------------------------------------ the tokenizer folder and the MTP draft layer
 run_tool() { (cd "$STRATA" && STRATA_GGUF_PY="$GGUF_PY" .venv/bin/python "$@"); }
@@ -360,7 +308,7 @@ elif [ "$CHECK" = 1 ]; then
 else
   say "the tokenizer folder"
   mkdir -p "$PREP"
-  run_tool tools/strata_tokenizer.py --gguf "$MODELS/$SHARD1" --out "$PREP"
+  run_tool tools/strata_tokenizer.py --gguf "$NATIVE" --out "$PREP"
 fi
 
 if [ "$NEXTN" = 1 ]; then
@@ -446,7 +394,7 @@ else
   [ "$NEXTN" = 1 ] && mtp=nextn
   python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" \
     ${vis[@]+"${vis[@]}"} ${coder[@]+"${coder[@]}"} --logs "$DATA/logs" --model "$MODEL" --route-prior "$PRIOR" --ram "$RAM" \
-    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --out "$CFG"
+    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --native "$NATIVE" --out "$CFG"
 fi
 
 if [ "$CHECK" = 1 ]; then

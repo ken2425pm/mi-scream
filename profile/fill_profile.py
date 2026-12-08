@@ -62,6 +62,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import cast
 
 HERE = Path(__file__).resolve().parent
 RELEASE = HERE.parent
@@ -114,6 +115,7 @@ def main():
     ap.add_argument("--fast", action="store_true",
                     help="the fast UD-Q4_K_XL: Coder mask, FNX_ROUTE_PRIOR=1.0, FNX_ONEHOP=2 (lossy; docs/GUIDE.md, \"Fast UD-Q4_K_XL\")")
     ap.add_argument("--template", help="another template than the model's")
+    ap.add_argument("--native", help="the model's GGUF: a single merged file, instead of the shard names the template has")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -173,7 +175,10 @@ def main():
             return {k: fill(v) for k, v in x.items()}
         return x
 
-    cfg = fill(json.loads(Path(a.template or HERE / template).read_text(encoding="utf-8")))
+    cfg = cast(dict, fill(json.loads(Path(a.template or HERE / template).read_text(encoding="utf-8"))))
+    if a.native:   # one merged GGUF: point --native at it, and stop requiring the shard names beside it
+        cfg["args"][cfg["args"].index("--native") + 1] = str(Path(a.native).resolve())
+        files = []
     cfg["gpu"] = ",".join(c.strip() for c in cards)
     if a.draft_vocab:
         cfg["args"][cfg["args"].index("--draft-vocab") + 1] = str(Path(a.draft_vocab).resolve())

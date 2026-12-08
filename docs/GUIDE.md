@@ -33,9 +33,11 @@ First prepare the data directory — the model files, the Strata serve tree (v0.
 bash setup.sh DATA --model qwen4_35b
 ```
 
-`setup.sh` needs network and about 36 GB. For the Qwen4 geometry it expects `build-gfx900-q35/mi-scream`, so build
-that first (`Q35=1 bash build.sh`); it writes `DATA/profile.json`. Then drive the engine through Strata's
-OpenAI-compatible server:
+`setup.sh` creates the server's Python environment (pip, one download) and writes `DATA/profile.json`; it fetches no
+models. Get those separately with `bash download-models.sh --model qwen4_35b --models DIR` (resumable, SHA-256
+verified), or point setup at a GGUF you already have: `--model-file /path/to/Qwen4-35B-A3B-UD-Q4_K_XL.gguf`. For
+the Qwen4 geometry it expects `build-gfx900-q35/mi-scream`, so build that first (`Q35=1 bash build.sh`). Then drive
+the engine through Strata's OpenAI-compatible server:
 
 ```sh
 bash run.sh DATA            # --port and --host are optional
