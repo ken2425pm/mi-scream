@@ -5,10 +5,11 @@
 # minutes; then GET /health says "loaded": true and the API is at http://HOST:PORT/v1. Stop it with Ctrl+C, then check
 # with rocm-smi (AMD) or nvidia-smi (P100) that the cards are free.
 #
-# The server is Strata v0.2.9, which setup.sh clones into DATA/strata-v0.2.9: it is the OpenAI-compatible front end, not
-# the engine. The engine is mi-scream (build-gfx900/mi-scream, or build/split/mi-scream-2 on the P100 path); the config's
-# "exe" names it.
+# The server is vendored (third_party/strata, Strata v0.2.9): it is the OpenAI-compatible front end, not the engine.
+# The engine is mi-scream (build-gfx900/mi-scream, or build/split/mi-scream-2 on the P100 path); the config's "exe"
+# names it. --server DIR takes another Strata checkout instead.
 set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
 say() { echo "run.sh: $*"; }
 die() { echo "run.sh: $*" >&2; exit 1; }
 USAGE="usage: bash run.sh DATA [--port 8080] [--host 127.0.0.1] [--config FILE] [--server DIR]"
@@ -29,7 +30,7 @@ done
 abspath() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 DATA=$(abspath "$DATA")
 CFG=$(abspath "${CFG:-$DATA/profile.json}")
-STRATA=$(abspath "${STRATA:-$DATA/strata-v0.2.9}")
+STRATA=$(abspath "${STRATA:-$HERE/third_party/strata}")
 PY=$STRATA/.venv/bin/python
 [ -f "$CFG" ] || die "no $CFG: run setup.sh first, or pass --config (hip-gfx900/profile-mi25-example.json for gfx900)"
 [ -x "$PY" ] && [ -f "$STRATA/serve/server.py" ] || die "no Strata server with its .venv in $STRATA: run setup.sh first, or pass --server DIR"

@@ -288,7 +288,7 @@ directly, so the launch geometry, the barrier grid, the scratch layout and the e
 own rather than a re-implementation.
 
 ```
-bash engine/tools/build-hc-bench.sh          # ~95 s, flags copied from hip-gfx900/build-gfx900.sh
+bash engine/tools/build-hc-bench.sh          # ~95 s, flags copied from build.sh
 $OUT/hc_bench [T] [iters]                    # T = window rows 1..16 (default 3), iters default 200
 ```
 

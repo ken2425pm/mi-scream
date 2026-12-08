@@ -8,3 +8,4 @@ __pycache__/
 /results*.json
 /models/
 *.gguf
+third_party/strata/.venv/

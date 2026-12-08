@@ -72,18 +72,18 @@ TheRock ROCm 10.3 (or any ROCm 7.x; see [`hip-gfx900/README-gfx900.md`](hip-gfx9
 
 ```sh
 # Qwen4-35B-A3B geometry (FNX_Q35=1)
-Q35=1 bash hip-gfx900/build-gfx900.sh
+Q35=1 bash build.sh
 # -> build-gfx900-q35/mi-scream
 
 # Flash-Next geometry (default)
-bash hip-gfx900/build-gfx900.sh
+bash build.sh
 # -> build-gfx900/mi-scream
 ```
 
 The Strata and llama.cpp headers are vendored in `third_party/`; a clone is all you need to build.
 
-One geometry per binary (`engine/src/model.hpp`). The CUDA/P100 path (`build.sh`, CMake) still builds `mi-scream-{2,3,4}`
-for 2/3/4 cards; it is upstream's and is not the gfx900 path.
+One geometry per binary (`engine/src/model.hpp`). The CUDA/P100 path (the `CMakeLists.txt`, `cmake`) still builds
+`mi-scream-{2,3,4}` for 2/3/4 cards; it is upstream's and is not the gfx900 path.
 
 ## Lineage
 
@@ -94,6 +94,11 @@ port) → **MI-Scream** (the Qwen4-35B-A3B and gfx906 work, and the correctness 
 
 And thank you to everyone else this builds on — llama.cpp and ggml, AMD and the TheRock ROCm stack, the model
 authors, and the people whose ideas are in these kernels. See [`CREDITS.md`](CREDITS.md).
+
+## Contributing
+
+Pull requests are not being accepted yet — please open an [issue](https://github.com/ken2425pm/mi-scream/issues)
+instead. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Not affiliated with AMD
 

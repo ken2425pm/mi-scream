@@ -1,26 +1,11 @@
-# MI-Scream on AMD gfx900 (Radeon Instinct MI25)
+# MI-Scream on AMD gfx900 (Radeon Instinct MI-25)
 
-> **MI-Scream** builds and runs on **TheRock ROCm 10.3** (PER720). The ROCm 7.2.4 references in the
-> test-machine and build sections below are bicktwister's original gfx900 machine; the code is the same.
+The gfx900 (Vega 10) port of Scream's two-card split engine: every layer split across two MI-25 cards, the experts
+resident in HBM, the cards' sums meeting in pinned host memory. It runs Qwen4-35B-A3B and Qwen3.8 Flash-Next 177B.
+This page is the port's design notes; the build, the numbers and the run are in the [README](../README.md) and the
+[GUIDE](../docs/GUIDE.md).
 
-This branch ports Scream's two-card split engine (`mi-scream`, Qwen3.8 Flash-Next 177B) to AMD Vega 10 / gfx900
-through HIP. **Experimental**: tested on one machine. Upstream (P100/CUDA) builds compile exactly as before:
-every behaviour change is under `FNX_HIP`.
-
-## Results
-
-2x MI25 16 GB (one on a CPU slot, one behind the chipset via an NVMe-OCuLink adapter, both PCIe 3.0 x4),
-i5-8600T, 64 GB RAM, ROCm 7.2.4, Flash-Next IQ3_S, 4,096 context, 120 W per card.
-
-| | 2x MI25 (this branch) | 2x P100 (Scream) |
-|---|---|---|
-| Writing | 26-27 tok/s | 32.0 tok/s |
-| Prefill, 3,105-token prompt | ~368 tok/s (8.4-8.5 s) | ~398 tok/s (7.8 s) |
-
-llama.cpp (ROCm) on the same cards: 5.0 tok/s writing. Correctness: the temp-0 answer matches the P100 engine's,
-and a 150-note needle test over the full prompt path passes.
-
-## What changed
+## What the port changes
 
 - **wave64**: Strata's HIP `ballot_sync` gives each 32-lane half its own bits (`strata-intrinsics-wave64.patch`);
   `__match_any_sync` is emulated per 32-lane half (`shim/fnx_gfx900.h`). Without these: "ring error 2" (NaN).
@@ -28,21 +13,23 @@ and a 150-note needle test over the full prompt path passes.
   (`moe.cuh`, `engine.cu`), `prmt` emulated (`dense.cuh`).
 - `model.cpp` accepts gfx900 for `FNX_ARCH < 70`; `selftest.cu` skips the tensor-core tests there.
 - `engine.cu`: the prompt profiler converts `wall_clock64()` ticks with the device's wall-clock rate.
-- `prefill.cu` (HIP only): **the prompt path's expert stage is copied by GPU kernels instead of the copy engine.**
-  On gfx900 a copy-engine copy that waits on another stream's event crawls (the profiler books it as `sum`);
-  this took prefill from 37 s to 8.4 s.
-  - `FNX_STAGE_COPY`: `batch N [U]` (default `batch 6`: one launch per layer, N blocks, U reads in flight),
-    `kernel N` (one launch per copy), `kick`, `sdma` (upstream behaviour).
-  - `FNX_STAGE_COPY_FILE`: a file whose first line overrides it, re-read every 2 s, for tuning without a restart.
+- `prefill.cu` (HIP only): the prompt path's expert stage is copied by GPU kernels instead of the copy engine (a
+  copy-engine copy that waits on another stream's event crawls on gfx900; this took prefill from 37 s to 8.4 s).
+  `FNX_STAGE_COPY` (`batch N [U]`, `kernel N`, `kick`, `sdma`) and `FNX_STAGE_COPY_FILE` tune it.
 
 ## Build
 
-1. TheRock ROCm 10.3 (this project's build), or a ROCm 7.x dev container (e.g. `rocm/dev-ubuntu-22.04:7.2.4-complete`), with `/dev/kfd` and `/dev/dri`.
-2. ROCm 7 ships no gfx900 rocBLAS kernels. Copy them from a ROCm 6.3.x install or image:
-   `cp /opt/rocm-6.3.4/lib/rocblas/library/*gfx900* /opt/rocm/lib/rocblas/library/`
-3. `STRATA=/path/to/strata-v0.2.9 bash hip-gfx900/build-gfx900.sh` -> `build-gfx900/mi-scream`
-4. Run through Strata's server with Scream's `run.sh` and a profile like `hip-gfx900/profile-mi25-example.json`
-   (set `exe`, `cwd`, the model paths and `api_key`).
+The build uses the vendored headers (`third_party/strata`, `third_party/llama.cpp`), so no external checkout and no
+network are needed:
+
+```sh
+Q35=1 bash build.sh     # Qwen4-35B-A3B
+# -> build-gfx900-q35/mi-scream
+```
+
+TheRock ROCm 10.3 is the build this lane uses; a ROCm 7.x dev container also works (on 7.x, gfx900 rocBLAS kernels
+may need copying from a 6.3.x install). See the [GUIDE](../docs/GUIDE.md) for the model files, the run, and the
+host settings.
 
 ## Host settings that matter
 
@@ -64,4 +51,5 @@ in slots lent while reading), `FNX_PF_ROWS 4096`, `FNX_PF_DMA 0`, `FNX_PEER 0`, 
 
 ## Credits
 
-Scream-P100 (Megla123) and Strata (Niko1221 and the Strata contributors), MIT. gfx900 port by Doodlebob, same license.
+Scream-P100 (Megla123), Strata (Niko1221 and the Strata contributors), and the gfx900 port (bicktwister), MIT. See
+[CREDITS.md](../CREDITS.md) and [LINEAGE.md](../LINEAGE.md).

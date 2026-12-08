@@ -27,7 +27,7 @@ S=${PYTHON_TOK:-${PYTHON:-python3}}
 ENGINE=${ENGINE:-$BASE/build-gfx900-q35/mi-scream}
 MODEL_Q8=${MODEL_Q8:-$BASE/models/Qwen4-35B-A3B-Q8_0.gguf}
 MODEL=${MODEL:-$MODEL_Q8}
-if [ -z "${ENGINE_ARGS:-}" ]; then ENGINE_ARGS="--native $MODEL_Q8"; fi
+if [ -z "${ENGINE_ARGS:-}" ]; then ENGINE_ARGS="--serve --native $MODEL_Q8"; fi
 LLAMA_TOKENIZE=${LLAMA_TOKENIZE:-llama-tokenize}
 export BASE TESTS WORK MODEL LLAMA_TOKENIZE
 mkdir -p "$B"

@@ -6,6 +6,8 @@ Here is how you run MI-Scream for yourself on two Radeon Instinct MI-25 (gfx900)
 
 - **Two cards**: MI-25 16 GB (gfx900, verified), or MI-50 32 GB (gfx906, planned).
 - **TheRock ROCm 10.3** (or any ROCm 7.x). The build uses `/opt/rocm/bin/hipcc`.
+- **`patch`** (the build applies `hip-gfx900/strata-intrinsics-wave64.patch`) and **`git`** (the clone); the host
+  object compiles with `/opt/rocm/llvm/bin/clang++`, which ships with ROCm.
 - **64 GB of RAM**: Qwen4-35B-A3B UD-Q4_K_XL holds about 40 GB once loaded.
 - **The vendored headers** are in `third_party/` (Strata's HIP shim and the pinned llama.cpp ggml headers); no
   external checkout or network fetch is needed to build.
@@ -15,21 +17,34 @@ Here is how you run MI-Scream for yourself on two Radeon Instinct MI-25 (gfx900)
 ## Build
 
 ```sh
-Q35=1 bash hip-gfx900/build-gfx900.sh
+Q35=1 bash build.sh
 # -> build-gfx900-q35/mi-scream
 ```
 
 `Q35=1` builds the Qwen4-35B-A3B geometry; drop it for Flash-Next (one geometry per binary,
-`engine/src/model.hpp`). The build uses the vendored headers in `third_party/`, so it needs no network.
+`engine/src/model.hpp`). The build uses the vendored headers in `third_party/`, so it needs no network. A clean
+build takes about 20–25 minutes on PER720 (24 objects; `JOBS=` sets the parallel jobs, default 6).
 
 ## Run
 
-The engine speaks the GEN line protocol on stdin (see `tests/`). For normal use, drive it through Strata's
-OpenAI-compatible server:
+First prepare the data directory — the model files, the Strata serve tree (v0.2.9 and its `.venv`) and a profile:
 
-1. Copy `hip-gfx900/profile-mi25-example.json` into your data directory.
-2. Set `exe` to the built `mi-scream`, plus `cwd`, the model paths and `api_key`.
-3. `bash run.sh DATA` (Strata's server; `--port` and `--host` are optional).
+```sh
+bash setup.sh DATA --model qwen4_35b
+```
+
+`setup.sh` creates the server's Python environment (pip, one download) and writes `DATA/profile.json`; it fetches no
+models. Get those separately with `bash download-models.sh --model qwen4_35b --models DIR` (resumable, SHA-256
+verified), or point setup at a GGUF you already have: `--model-file /path/to/Qwen4-35B-A3B-UD-Q4_K_XL.gguf`. For
+the Qwen4 geometry it expects `build-gfx900-q35/mi-scream`, so build that first (`Q35=1 bash build.sh`). Then drive
+the engine through Strata's OpenAI-compatible server:
+
+```sh
+bash run.sh DATA            # --port and --host are optional
+```
+
+The engine is the profile's `exe`. It runs as `--serve` — the GEN/BGEN line protocol on stdin — which the server
+adds; running the binary directly needs the same `--serve`.
 
 Host settings that matter:
 
