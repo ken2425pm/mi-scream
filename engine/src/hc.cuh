@@ -174,6 +174,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     __shared__ __align__(16) Lq xq[T][H_SL];
     __shared__ float xd[T][H_SL / 32];
     __shared__ float red[T][H_DT / 32];
+    __shared__ float r2[T][H_SL];
     HcUp<T, H16>& up = *reinterpret_cast<HcUp<T, H16>*>(&xs[0][0]);
     auto& lq = up.lq;
     auto& ld = up.ld;
@@ -205,6 +206,10 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
 #pragma unroll
             for (int k = 0; k < T; ++k) xs[k][t] = 0.f;
         }
+        if (t < H_SL) {
+#pragma unroll
+            for (int k = 0; k < T; ++k) r2[k][t] = r[k] * r[k];
+        }
         if (grp == 0) {
 #pragma unroll
             for (int k = 0; k < T; ++k) {
@@ -221,9 +226,12 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     }
     __syncthreads();
     if (grp == 0 && t < T) {
-        float v = 0.f;
-        for (int w = 0; w < H_DT / 32; ++w) v += red[t][w];
-        a.ssp[(size_t) t * H_NS + s] = v;
+        // exact double sum of the slice's squared residuals (up to 320 floats fit in 53 bits),
+        // so the ssp is the correctly-rounded sum regardless of how the compiler associates the
+        // adds -- bit-faithful across block sizes (the float warp-tree sum was not).
+        double v = 0.0;
+        for (int i = 0; i < width; ++i) v += (double) r2[t][i];
+        a.ssp[(size_t) t * H_NS + s] = (float) v;
     }
     for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
         const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
