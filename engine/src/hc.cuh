@@ -1,4 +1,4 @@
-// The hyper-connection read (build_hc_mix) in one launch of H_NS * H_RG = 56 blocks' work, with two grid barriers
+// The hyper-connection read (build_hc_mix) in one launch of H_NS * H_RG blocks' work (Qwen4-35B 112), with two grid barriers
 // (included by kernels.cu). The Q8_0 mixes run on int8 activations with dp4a, as llama.cpp's CUDA path quantizes a
 // Q8_0 matmul's input to q8_1.
 //   down:   block (slice s of up to H_SL columns: Flash-Next 352 or 384, Qwen4-35B 288 or 320; row group): R' = R + bo * 2 sigmoid(inj / HC) for the slice, xs = R' * w_norm,
@@ -8,27 +8,42 @@
 //           lo = silu(rs-weighted sum of the slices' partials / HC) as int8 per 32; the inject rows likewise.
 //   up:     (after the second barrier) block b = 32 columns: every stream's up row of each column . lo, then
 //           mixed = mean_c xn_c * sigmoid(.), R <- R' when a write was folded in, mixed as q8_1 when asked.
-// The barriers need every block of the grid resident at once: the grid is one block per SM, up to 56 (hc_prepare), and a
-// block of a card with fewer SMs takes the down parts of 56 / SMs of them in turn; a block takes the up shares
-// vb = blockIdx.x + k * grid in turn. Nothing else may run on the card during a read (the engine's
+// The barriers need every block of the grid resident at once: the grid is one block per SM (hc_prepare), and a block of a
+// card with fewer SMs takes the down parts of H_BLOCKS / SMs of them in turn; a block takes the up shares
+// vb = blockIdx.x + k * grid in turn. Two blocks a CU do not co-reside at this kernel's footprint (measured: a grid of 96
+// on 64 CUs faults), so the grid is the CU count. Nothing else may run on the card during a read (the engine's
 // second-stream branches fork after it). A barrier that waits too long sets bit 4 of err.
 namespace {
 
-// 56 equal rectangles, one per SM of a P100: H_NS slices (H_SL: the widest) x H_RG row groups; group 1 has the inject rows too, a warp of its own
+// H_NS slices (H_SL: the widest) x H_RG row groups, one block each; the last group has the inject rows too, a warp of its own
 // H_SL: the widest slice, whole units of 32 (Flash-Next 12 units = 384 as before, Qwen4-35B 10 = 320: with 384 the last slice of the last
-// row read 64 bytes past the down weights, compute-sanitizer 4 Dec); H_R0: the row groups' split (Flash-Next 160 as before, Qwen4-35B 128)
-constexpr int H_NS = 28, H_SL = (D / 32 + H_NS - 1) / H_NS * 32, H_SPS = H_NS / HC, H_R0 = LR / 2;
-constexpr int H_ROWS = LR + HC, H_RG = 2;
-constexpr int H_TPRD = 4, H_DT = ((H_ROWS - H_R0) * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
-static_assert(H_NS % HC == 0 && H_SL <= H_DT && H_R0 * H_TPRD % 32 == 0, "slices inside a stream, a thread per column, the inject rows from a warp's start");
+// row read 64 bytes past the down weights, compute-sanitizer 4 Dec); H_R0: the row groups' split (LR / H_RG)
+constexpr int H_NS = 28, H_SL = (D / 32 + H_NS - 1) / H_NS * 32, H_SPS = H_NS / HC;
+constexpr int H_ROWS = LR + HC, H_RG = 4, H_R0 = LR / H_RG;
 // slice s starts at column unit s * 320 / 28 (a unit: q8's 32 columns), so every stream starts a slice and the slices have 11 or 12 units
 __host__ __device__ __forceinline__ constexpr int hc_col0(int s) { return s * (D / 32) / H_NS * 32; }
 // up: shares of 32 columns (mixed as q8_1 needs its blocks whole), walked over the grid, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
-constexpr int H_UPC = 32, H_TPRU = 16, H_UB = LR / 32, H_UPS = N / H_UPC;
-static_assert(H_UPC * H_TPRU <= H_DT && H_UB <= H_TPRU, "the up lanes");
+constexpr int H_UPC = 32, H_TPRU = 8, H_UB = LR / 32, H_UPS = N / H_UPC;
+// H_UPS (the up phase's shares, N / 32 = 64) and H_BLOCKS (H_NS * H_RG = 112) are independent: since the row split the
+// grid can be larger than the up share space, so the up phase takes a share only if blockIdx.x is inside H_UPS
+// H_DT: the widest of the block's three parts — a row group (H_R0 rows, the last one the inject rows too, H_TPRD lanes a row),
+// one thread per column of the widest slice, and the up lanes plus the one thread that runs the grid barrier. H_RG = 4 makes a
+// group H_R0 + HC rows, so the block is 320 threads rather than 544: gfx900's register file then allows 128 VGPRs a thread where
+// the 544-thread form was held at 84 and spilled ~116 B a lane, and two blocks fit one CU
+constexpr int H_TPRD = 4, H_DTR = ((H_R0 + HC) * H_TPRD + 31) / 32 * 32, H_DTU = H_UPC * H_TPRU + 32;
+constexpr int H_DTS = H_SL > H_DTU ? H_SL : H_DTU;
+constexpr int H_DT = H_DTR > H_DTS ? H_DTR : H_DTS, H_BLOCKS = H_NS * H_RG;
+static_assert(H_NS % HC == 0 && H_SL <= H_DT && H_R0 * H_TPRD % 32 == 0, "slices inside a stream, a thread per column, the inject rows from a warp's start");
+static_assert(H_UPC * H_TPRU < H_DT && H_UB <= H_TPRU, "the up lanes, and the block's last thread free for the barrier");
 // the grid barrier's counter runs modulo hc_bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals
 // stay in one generation [k * g, (k + 1) * g) across the wrap
 __host__ __device__ constexpr unsigned hc_bar_mod(unsigned g) { return 0xffffffffu / g * g; }
+
+#ifdef HC_DBG_RED
+// HC_DBG_RED builds only: r[] per thread and red[] per warp, so a harness can localise an ssp difference to the
+// reduction or to its inputs. Layout: [H_BLOCKS][T][H_DT] r, then [H_BLOCKS][T][H_DT/32] red.
+__device__ float* g_hc_dbg = nullptr;
+#endif
 
 struct HcArgs {
     float* R;
@@ -195,6 +210,12 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             for (int k = 0; k < T; ++k) {
                 const float v = wsum(r[k] * r[k]);
                 if (lane == 0) red[k][warp] = v;
+#ifdef HC_DBG_RED
+                if (g_hc_dbg) {
+                    g_hc_dbg[((size_t) vb * T + k) * H_DT + t] = r[k];
+                    if (lane == 0) g_hc_dbg[(size_t) H_BLOCKS * T * H_DT + ((size_t) vb * T + k) * (H_DT / 32) + warp] = v;
+                }
+#endif
             }
         }
     }
@@ -214,7 +235,9 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         constexpr int NQ = H_SL / 8 / H_TPRD;
         const int j = t % H_TPRD, row = grp * H_R0 + t / H_TPRD;
         const int nrows = a.w_inj ? H_ROWS : LR;
-        const bool live = row < (grp ? nrows : H_R0);   // a lane past the group's rows has nothing to do
+        // a group's rows end at the next group's start; the last one takes the inject rows as well
+        const int row_end = grp == H_RG - 1 ? nrows : (grp + 1) * H_R0;
+        const bool live = row < row_end;   // a lane past the group's rows has nothing to do
         const int rr = live ? row : 0;
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
@@ -283,7 +306,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
             }
     };
-    load_up(blockIdx.x);
+    if (blockIdx.x < H_UPS) load_up(blockIdx.x);   // H_BLOCKS (112) is larger than H_UPS (64): see the up phase
     if ((a.up2 & 2) && ulive)
         for (int v2 = (int) blockIdx.x + (int) grid; v2 < H_UPS; v2 += (int) grid)
 #pragma unroll
@@ -319,8 +342,10 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             if constexpr (H16) h_block(silu_(sum / (float) HC), &lq[k][r & ~31], &ld[k][r / 32]);
             else q8_block(silu_(sum / (float) HC), &lq[k][r & ~31], &ld[k][r / 32]);
         }
-        if (blockIdx.x == 0 && a.w_inj && warp < T && lane < HC) {
-            const int k = warp, r = LR + lane;
+        // block 0's inject rows, one token a warp, the same warp taking k, k + H_DT/32, ... when T is wider than the block
+        if (blockIdx.x == 0 && a.w_inj && lane < HC)
+            for (int k = warp; k < T; k += H_DT / 32) {
+            const int r = LR + lane;
             float pv[H_NS];
 #pragma unroll
             for (int q = 0; q < H_NS; ++q) pv[q] = __ldcg(a.part + ((size_t) q * T + k) * H_ROWS + r);
@@ -333,7 +358,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 sum = fmaf(rs[k][cc], p, sum);
             }
             a.inject[k * HC + lane] = sum;
-        }
+            }
         __syncthreads();
     } else {
     // ---------------- reduce: item (token k, lo block b) per warp, then each token's inject rows
@@ -371,8 +396,10 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     __syncthreads();
     }
     // ---------------- up, share vb = 32 columns b
+    // a block past the last up share has no share to take: H_BLOCKS (H_NS * H_RG = 112) is larger than H_UPS (N / 32 = 64),
+    // so on a card whose grid exceeds 64 the blocks above it would otherwise run an out-of-range share
     vb = blockIdx.x;
-    do {
+    if (vb < H_UPS) do {
     if (vb != blockIdx.x) {
         __syncthreads();   // the last share is done with gs / ms
         if (!(a.up2 & 1)) load_up(vb);   // FNX_HC_UP2 1: loaded after the last share's dots
@@ -439,17 +466,19 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     if (!a.q8) continue;
     __syncthreads();
     static_assert(H_UPC == 32, "one q8_1 block per token per up block");
-    if (warp < T) {
-        const float xi = ms[warp][lane];
+    // a warp takes one token a round: token warp, warp + H_DT/32, ... A block of H_DT threads has H_DT/32 warps of 32
+    // lanes, which is fewer than MAXT when H_DT is small (320: 10), so the loop is what covers a wide window
+    for (int kk = warp; kk < T; kk += H_DT / 32) {
+        const float xi = ms[kk][lane];
         const float amax = wmax(fabsf(xi)), sm = wsum(xi);
         const float dq = amax / 127.0f;
-        block_q8_1& yq = a.q8[(size_t) warp * (N / 32) + b];
+        block_q8_1& yq = a.q8[(size_t) kk * (N / 32) + b];
         const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(xi / dq);
         yq.qs[lane] = qv;
         if (lane == 0) yq.ds = make_half2(__float2half(dq), __float2half(sm));
         if (a.tq) {
-            a.tq[(size_t) warp * N + b * 32 + lane] = qv;
-            if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));
+            a.tq[(size_t) kk * N + b * 32 + lane] = qv;
+            if (lane == 0) a.td[(size_t) kk * (N / 32) + b] = __half2float(__float2half(dq));
         }
     }
     } while ((vb += grid) < H_UPS);
