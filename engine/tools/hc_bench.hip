@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 2 ? atoi(argv[2]) : 200;
     const bool with_q8 = argc > 3 && atoi(argv[3]) != 0;   // the q8_1 twin the engine always passes
     const bool with_bo = argc > 4 && atoi(argv[4]) != 0;   // the residual term the engine passes: R becomes an output
+    const bool no_winj = argc > 5 && atoi(argv[5]) != 0;   // the head/mix projections pass w_inj=nullptr: no inject rows, no inject output
     if (T < 1 || T > MAXT) { fprintf(stderr, "T 1..%d\n", MAXT); return 2; }
 
     // deterministic inputs: R, w_norm, inj_prev, the q8_0 down and up weights, the bf16 inject rows
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
 
     Q8S wd{dq1, dd1}, wu{dq2, dd2};
     for (int i = 0; i < 3; ++i)
-        hc_read(dR, dbo, d_ip, d_wn, wd, wu, dwinj, 1e-6f, d_mix, d_inj, d_scratch, d_err, T, (void*) 0, dq8);
+        hc_read(dR, dbo, d_ip, d_wn, wd, wu, (no_winj ? nullptr : dwinj), 1e-6f, d_mix, d_inj, d_scratch, d_err, T, (void*) 0, dq8);
     cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { fprintf(stderr, "warm-up: %s\n", cudaGetErrorString(e)); return 1; }
 
@@ -120,7 +121,7 @@ int main(int argc, char** argv) {
     cudaEventCreate(&e0); cudaEventCreate(&e1);
     cudaEventRecord(e0);
     for (int i = 0; i < iters; ++i)
-        hc_read(dR, dbo, d_ip, d_wn, wd, wu, dwinj, 1e-6f, d_mix, d_inj, d_scratch, d_err, T, (void*) 0, dq8);
+        hc_read(dR, dbo, d_ip, d_wn, wd, wu, (no_winj ? nullptr : dwinj), 1e-6f, d_mix, d_inj, d_scratch, d_err, T, (void*) 0, dq8);
     cudaEventRecord(e1);
     e = cudaEventSynchronize(e1);
     if (e != cudaSuccess) { fprintf(stderr, "run: %s\n", cudaGetErrorString(e)); return 1; }
@@ -135,7 +136,7 @@ int main(int argc, char** argv) {
         CK(cudaMalloc((void**) &d_dbg, sizeof(float) * n));
         cudaMemset(d_dbg, 0, sizeof(float) * n);
         CK(cudaMemcpyToSymbol(g_hc_dbg, &d_dbg, sizeof(float*)));
-        hc_read(dR, dbo, d_ip, d_wn, wd, wu, dwinj, 1e-6f, d_mix, d_inj, d_scratch, d_err, T, (void*) 0, dq8);
+        hc_read(dR, dbo, d_ip, d_wn, wd, wu, (no_winj ? nullptr : dwinj), 1e-6f, d_mix, d_inj, d_scratch, d_err, T, (void*) 0, dq8);
         CK(cudaDeviceSynchronize());
         if (const char* dp = getenv("HC_DUMP_RED")) {
             std::vector<float> dbg(n);
@@ -181,12 +182,12 @@ int main(int argc, char** argv) {
     }
     {
         const size_t np = (size_t) H_NS * T * H_ROWS, ns = (size_t) T * H_NS;
-        const size_t nq = (size_t) T * LR / 4, nd = (size_t) T * LR / 32;   // loq is int8: T*LR bytes = T*LR/4 floats
+        const size_t nq = (size_t) T * LR / 4, nloq = (size_t) T * LR / 2, nd = (size_t) T * LR / 32;   // loq int8 = T*LR/4 floats; the f16 reserve is T*LR/2; lod starts after it
         printf("scratch: %016llx  (part %016llx  ssp %016llx  loq %016llx  lod %016llx)\n",
                (unsigned long long) fnv(osc.data(), used * 4), (unsigned long long) fnv(osc.data(), np * 4),
                (unsigned long long) fnv(osc.data() + np, ns * 4),
                (unsigned long long) fnv(osc.data() + np + ns, nq * 4),
-               (unsigned long long) fnv(osc.data() + np + ns + nq, nd * 4));
+               (unsigned long long) fnv(osc.data() + np + ns + nloq, nd * 4));
     }
     if (const char* dp = getenv("HC_DUMP_ALL")) {   // every output, for the CPU reference A/B
         char f[512];
@@ -217,5 +218,6 @@ int main(int argc, char** argv) {
         printf("\n");
     }
     printf("sanity: |mixed|^2 %.6g   err bits 0x%x\n", s2, err);
+    if (err) { fprintf(stderr, "ERR 0x%x: a grid barrier timed out; the outputs above are NOT trustworthy\n", err); return 1; }
     return 0;
 }
