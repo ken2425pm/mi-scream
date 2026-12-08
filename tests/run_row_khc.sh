@@ -32,8 +32,8 @@ MODEL=${MODEL:-$BASE/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf}
 MODEL_Q8=${MODEL_Q8:-$BASE/models/Qwen4-35B-A3B-Q8_0.gguf}
 ENGINE_Q4=${ENGINE_Q4:-$ENGINE}
 ENGINE_Q8=${ENGINE_Q8:-$ENGINE}
-if [ -z "${ENGINE_ARGS_Q4:-}" ]; then ENGINE_ARGS_Q4="--native $MODEL"; fi
-if [ -z "${ENGINE_ARGS_Q8:-}" ]; then ENGINE_ARGS_Q8="--native $MODEL_Q8"; fi
+if [ -z "${ENGINE_ARGS_Q4:-}" ]; then ENGINE_ARGS_Q4="--serve --native $MODEL"; fi
+if [ -z "${ENGINE_ARGS_Q8:-}" ]; then ENGINE_ARGS_Q8="--serve --native $MODEL_Q8"; fi
 LLAMA_TOKENIZE=${LLAMA_TOKENIZE:-llama-tokenize}
 export BASE TESTS WORK MODEL LLAMA_TOKENIZE
 mkdir -p "$B"

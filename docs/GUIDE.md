@@ -24,12 +24,22 @@ Q35=1 bash build.sh
 
 ## Run
 
-The engine speaks the GEN line protocol on stdin (see `tests/`). For normal use, drive it through Strata's
+First prepare the data directory — the model files, the Strata serve tree (v0.2.9 and its `.venv`) and a profile:
+
+```sh
+bash setup.sh DATA --model qwen4_35b
+```
+
+`setup.sh` needs network and about 36 GB. For the Qwen4 geometry it expects `build-gfx900-q35/mi-scream`, so build
+that first (`Q35=1 bash build.sh`); it writes `DATA/profile.json`. Then drive the engine through Strata's
 OpenAI-compatible server:
 
-1. Copy `hip-gfx900/profile-mi25-example.json` into your data directory.
-2. Set `exe` to the built `mi-scream`, plus `cwd`, the model paths and `api_key`.
-3. `bash run.sh DATA` (Strata's server; `--port` and `--host` are optional).
+```sh
+bash run.sh DATA            # --port and --host are optional
+```
+
+The engine is the profile's `exe`. It runs as `--serve` — the GEN/BGEN line protocol on stdin — which the server
+adds; running the binary directly needs the same `--serve`.
 
 Host settings that matter:
 

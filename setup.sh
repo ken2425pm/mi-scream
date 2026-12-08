@@ -36,7 +36,7 @@
 # Options:
 #   --model M        iq3_s (default): ISTA-DASLab's GSQ-RCO IQ3_S; q4_k_xl: Unsloth's UD-Q4_K_XL (512k, needs 96 GB of RAM, or
 #                    64 GB with --ram 64); edge0: Edge0's Edge0-145B-NVFP4 (512k, needs 96 GB of RAM); qwen4_35b: Qwen4-35B-A3B,
-#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; an engine of its own: run 'MODEL=q35 bash build.sh' first; of the
+#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; an engine of its own: run 'Q35=1 bash build.sh' first; of the
 #                    options below that change the profile only --no-pictures; docs/QWEN4-35B.md)
 #   --engine E       for --model qwen4_35b: split (default), mi-scream-2; q4e: our own engine for several conversations at once
 #                    (run 'bash engine-q4e/build.sh' first; four at a time, no pictures; docs/Q4E.md). The other models: split only
@@ -159,14 +159,12 @@ DATA=$(abspath "$DATA")
 MODELS=$(abspath "${MODELS:-$DATA/models}")
 STRATA=$(abspath "${STRATA:-$DATA/strata-v0.2.9}")
 PREP=$DATA/prep
-EXE=$HERE/build/split/mi-scream-2
+EXE=$HERE/build-gfx900/mi-scream
 BUILD_CMD="bash build.sh"
-if [ "$RAM" = 32 ] || { [ "$RAM" = 64 ] && [ "$MODEL" = q4_k_xl ]; }; then   # the low-RAM engine
-  EXE=$HERE/build-32g/split/mi-scream-2; BUILD_CMD="bash build.sh --32g"
-elif [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; then   # q4e, our own engine (docs/Q4E.md)
+if [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; then   # q4e (P100/CUDA; not the gfx900 path)
   EXE=$HERE/engine-q4e/build/q4e; BUILD_CMD="bash engine-q4e/build.sh"
 elif [ "$MODEL" = qwen4_35b ]; then   # Qwen4-35B-A3B's geometry is compiled in: its own build
-  EXE=$HERE/build-q35/split/mi-scream-2; BUILD_CMD="MODEL=q35 bash build.sh"
+  EXE=$HERE/build-gfx900-q35/mi-scream; BUILD_CMD="Q35=1 bash build.sh"
 fi
 GG=${GG:-$HERE/third_party/llama.cpp}   # the vendored ggml headers (the build needs nothing else)
 GGUF_PY=${GGUF_PY:-$GG/gguf-py}         # llama.cpp's gguf-py, which Strata's tokenizer and MTP tools import

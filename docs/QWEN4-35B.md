@@ -88,7 +88,7 @@ about 40 GB of disk.
 
 ```bash
 git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
-MODEL=q35 bash build.sh                          # Qwen4-35B-A3B's engine, into build-q35/ (the sizes are compiled in)
+Q35=1 bash build.sh                             # Qwen4-35B-A3B's engine, into build-gfx900-q35/ (the sizes are compiled in)
 bash setup.sh /data/qwen4-35b --model qwen4_35b  # Strata v0.2.9, the model (36 GB), tokenizer, run config
 bash run.sh /data/qwen4-35b                      # OpenAI-compatible API on http://127.0.0.1:8080/v1, loaded in about a minute
 ```
