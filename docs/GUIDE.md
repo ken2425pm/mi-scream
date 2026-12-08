@@ -6,6 +6,8 @@ Here is how you run MI-Scream for yourself on two Radeon Instinct MI-25 (gfx900)
 
 - **Two cards**: MI-25 16 GB (gfx900, verified), or MI-50 32 GB (gfx906, planned).
 - **TheRock ROCm 10.3** (or any ROCm 7.x). The build uses `/opt/rocm/bin/hipcc`.
+- **`patch`** (the build applies `hip-gfx900/strata-intrinsics-wave64.patch`) and **`git`** (the clone); the host
+  object compiles with `/opt/rocm/llvm/bin/clang++`, which ships with ROCm.
 - **64 GB of RAM**: Qwen4-35B-A3B UD-Q4_K_XL holds about 40 GB once loaded.
 - **The vendored headers** are in `third_party/` (Strata's HIP shim and the pinned llama.cpp ggml headers); no
   external checkout or network fetch is needed to build.
