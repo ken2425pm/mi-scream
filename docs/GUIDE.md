@@ -15,7 +15,7 @@ Here is how you run MI-Scream for yourself on two Radeon Instinct MI-25 (gfx900)
 ## Build
 
 ```sh
-Q35=1 bash hip-gfx900/build-gfx900.sh
+Q35=1 bash build.sh
 # -> build-gfx900-q35/mi-scream
 ```
 

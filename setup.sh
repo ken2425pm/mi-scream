@@ -2,7 +2,7 @@
 # setup.sh DATA [options]: the P100 reference setup (upstream Scream-P100's model preparation): everything the engine
 # needs besides itself, in the folder DATA (run build.sh first).
 #
-# On gfx900 (and, when it lands, gfx906/MI-50) the model files are the same, but the build is hip-gfx900/build-gfx900.sh
+# On gfx900 (and, when it lands, gfx906/MI-50) the model files are the same, but the build is build.sh
 # and the run config is hip-gfx900/profile-mi25-example.json (README-gfx900.md, docs/GUIDE.md). This script's own engine
 # paths and card detection are the P100 ones; its model download and Strata-server steps are shared.
 #

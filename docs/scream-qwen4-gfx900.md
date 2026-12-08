@@ -44,7 +44,7 @@ of the switches. Sections "The switch A/B after the merge" and "The hc arm" belo
 ## State at hand-off — 2026-12-06
 
 - **Branch `gfx900-q35`, tagged `qwen4-79tps-2026-12-06`**, at `c7ccb1b`: `6333b71` merges upstream
-  `20e8f0b`; `c7ccb1b` adds `engine/src/dflash2.cu` to `hip-gfx900/build-gfx900.sh`'s hand-written source
+  `20e8f0b`; `c7ccb1b` adds `engine/src/dflash2.cu` to `build.sh`'s hand-written source
   list (without it the link fails on `fnx::Dflash2`); `07bf8f9` is the measured arm that reverts `hc.cuh`
   to `e16647b`'s kernel and is the state the keep.
 - **Binaries.** Lane engine `mi-scream` sha256 `a26e6e37…` (hc reverted; the switches come from the
@@ -82,7 +82,7 @@ port; raising it is a profile change.
 | q35 sizes: N=2048, NL=40, NEXP=256, TOPK=8, FF=512, NKH=16/NVH=32, NQH=16/NKVH=2 | `model.hpp:44-52` |
 | the file on disk has the same shape — `qwen4exp`, 41 blocks (40 + in-file MTP `blk.40`), 256 experts, n_embd 2048, 912 tensors | header parse recorded in per720-strata-qwen4-gfx900-2026-12-05 |
 | model: the single GGUF `Qwen4-35B-A3B-UD-Q4_K_XL.gguf` in the model dir, 36,239,364,256 B | `ls` on per720, 2026-12-06 |
-| the port's build script defines `FNX_NCARD=2 FNX_ARCH=60 FNX_27B=0` and no `FNX_Q35` | `hip-gfx900/build-gfx900.sh` FLAGS |
+| the port's build script defines `FNX_NCARD=2 FNX_ARCH=60 FNX_27B=0` and no `FNX_Q35` | `build.sh` FLAGS |
 | it takes its hip_compat shim headers from a Strata checkout (`STRATA=`) and applies `strata-intrinsics-wave64.patch` | same script — headers, not a code pull |
 | `fnx_gfx900.h` maps `__match_any_sync` to a 32-lane shuffle loop and says nothing about `__ballot_sync` | `hip-gfx900/shim/fnx_gfx900.h:14-19` |
 | ballot call sites on the QSA/topk path: `qsa.cuh:455,610,718,752,779,804`, `topk.cuh:120` | `grep -n __ballot engine/src` |
@@ -115,7 +115,7 @@ recorded here.
 | oracle run | 16 prompts, 1 token each, `n_probs` 50, temperature 0, raw `/completion` (no chat template); `-ngl 32 -sm tensor -c 1024 -ot per_layer_token_embd=CPU`, `llama-server` build 12993. Saved per prompt under `~/.hermes/cache/scratch/qwen4-oracle/p00..p15.json`, meta in `_meta.json`. Prefill 0.4–9.9 s per prompt, ~4 s median. Greedy tops are sane (Paris / ` ls` / ` cos` / ` id`). |
 | ballot probe, patched arm (the arm the build script makes) | `ballot(0xffffffff)` **0/64 wrong**, `ballot(FULL)` 0/64, `match_any` 0/64, `shfl_xor` 0/64 — at 32, 64, 256 and 1024 threads |
 | ballot probe, control arm (same tree, patch not applied) | 32 threads: 0/64. 64/256/1024 threads: **32/64 wrong** — lane 40 gets `0x49249249` (lane 0's half) where the 32-lane half expects `0x92492492`. This is strata-gfx900-bug-inventory B26 reproduced in this tree. `match_any` and `shfl_xor` are 0/64 wrong in both arms. |
-| verdict | **No shim change is pending.** `hip-gfx900/build-gfx900.sh` applies `strata-intrinsics-wave64.patch` before compiling, so every build of this fork gets the fixed ballot. The probe's job was to find out whether Qwen4 would inherit the B26 shape; it will not. The control arm also shows the fix is load-bearing, not cosmetic — remove the patch and 32 of 64 lanes go wrong at every block size over one warp. |
+| verdict | **No shim change is pending.** `build.sh` applies `strata-intrinsics-wave64.patch` before compiling, so every build of this fork gets the fixed ballot. The probe's job was to find out whether Qwen4 would inherit the B26 shape; it will not. The control arm also shows the fix is load-bearing, not cosmetic — remove the patch and 32 of 64 lanes go wrong at every block size over one warp. |
 | baseline | both MI-25 at `power1_cap` 150000000 (150 W); `RLIMIT_MEMLOCK` 171798691840 B (160 GiB) — the 23.6 GiB ceiling recorded on 2026-12-05 is gone after the reboot, so the host-read table can be locked; stack TheRock 10.3 (`/opt/rocm` symlinks to it), clang 24 |
 | stack note | `__ballot_sync(unsigned, …)` and `__shfl_xor_sync(unsigned, …)` do **not compile** against HIP's own headers on this stack (static_assert: "The mask must be a 64-bit integer"). The engine compiles only because Strata's `engine/include/strata/hip_compat/intrinsics.hpp` macro-maps those names to its shim (`#define __ballot_sync(mask, predicate) …`, lines 151–155). The fork's `fnx_gfx900.h` then supplies `__match_any_sync`, which Strata's header does not map. |
 
@@ -126,7 +126,7 @@ appending upstream's Qwen4 section. Commit. No build-script edit in this commit.
 
 ## Phase 2 — the q35 build (its own commit)
 
-`hip-gfx900/build-gfx900.sh` gains `Q35=${Q35:-0}`, `-DFNX_Q35=$Q35` and a `build-gfx900-q35` build
+`build.sh` gains `Q35=${Q35:-0}`, `-DFNX_Q35=$Q35` and a `build-gfx900-q35` build
 dir when it is 1. Build **both** geometries: the fnx binary stays as the regression control. Record
 size and sha256 of each.
 
@@ -175,7 +175,7 @@ evidence, and where it stands.
    **Changed to 0** in this lane's profile; the template still carries the P100 value.
 6. **The tokenizer tool needs two things a bare `python3` lacks**: `PYTHONPATH=<strata>/terminal/tools`
    (`gguf_reader`) and Strata's `.venv` (`regex`).
-7. **`hip-gfx900/build-gfx900.sh` takes `STRATA=` expecting `include/` at the top of the checkout.** Strata's
+7. **`build.sh` takes `STRATA=` expecting `include/` at the top of the checkout.** Strata's
    0.2.16 layout moved it to `engine/include`, so the value must be `<checkout>/engine`.
 8. **The port's build script had no way to build the q35 geometry.** Fixed on branch `gfx900-q35`
    (`Q35=1`, commit `e16647b`); the flag reaches both compilers and picks `build-gfx900-q35/`.

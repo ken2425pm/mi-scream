@@ -23,7 +23,7 @@ The build uses the vendored headers (`third_party/strata`, `third_party/llama.cp
 network are needed:
 
 ```sh
-Q35=1 bash hip-gfx900/build-gfx900.sh     # Qwen4-35B-A3B
+Q35=1 bash build.sh     # Qwen4-35B-A3B
 # -> build-gfx900-q35/mi-scream
 ```
 
