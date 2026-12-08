@@ -95,6 +95,11 @@ port) → **MI-Scream** (the Qwen4-35B-A3B and gfx906 work, and the correctness 
 And thank you to everyone else this builds on — llama.cpp and ggml, AMD and the TheRock ROCm stack, the model
 authors, and the people whose ideas are in these kernels. See [`CREDITS.md`](CREDITS.md).
 
+## Contributing
+
+Pull requests are not being accepted yet — please open an [issue](https://github.com/ken2425pm/mi-scream/issues)
+instead. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Not affiliated with AMD
 
 MI-Scream is an independent project. "Radeon Instinct", "MI-25" and "MI-50" are AMD trademarks, used here only to
