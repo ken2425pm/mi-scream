@@ -236,8 +236,10 @@ elif command -v nvidia-smi >/dev/null; then
     found=$(echo "$p100" | awk '{print $1}' | paste -sd, -)
     say "WARNING: nvidia-smi does not show two Tesla P100 (found: ${found:-none}); the profile names cards 0,1"
   fi
+elif command -v rocm-smi >/dev/null 2>&1 || command -v amd-smi >/dev/null 2>&1; then
+  ok "AMD cards: the profile names cards 0,1 (gfx900 / MI-25)"
 else
-  say "WARNING: no nvidia-smi; the profile names cards 0,1"
+  say "WARNING: no nvidia-smi or rocm-smi; the profile names cards 0,1"
 fi
 mem_gib=$(awk '/^MemTotal:/ {print int($2 / 1048576)}' /proc/meminfo)
 if [ "$MODEL" = qwen4_35b ] && [ "$mem_gib" -lt 60 ]; then
