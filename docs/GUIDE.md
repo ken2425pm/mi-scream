@@ -20,7 +20,8 @@ Q35=1 bash build.sh
 ```
 
 `Q35=1` builds the Qwen4-35B-A3B geometry; drop it for Flash-Next (one geometry per binary,
-`engine/src/model.hpp`). The build uses the vendored headers in `third_party/`, so it needs no network.
+`engine/src/model.hpp`). The build uses the vendored headers in `third_party/`, so it needs no network. A clean
+build takes about 20–25 minutes on PER720 (24 objects; `JOBS=` sets the parallel jobs, default 6).
 
 ## Run
 
