@@ -589,6 +589,13 @@ so that vector is not usable evidence until it is re-captured, and the set is 15
 **0/16** against `HC_REVERT`. Decode at the same 125 W cap, same `FNX_ROWS_W=1 FNX_ROWS_WRB=16
 FNX_FOLD_ALL=1`, same protocol (3 prompts, 128 new tokens, 5 interleaved rounds, median of 15):
 **79.3 → 92.4 tok/s, +16.5 %**; 4k prefill 1,157 → 1,162 (flat, as expected — the change is decode-side).
+
+> **This bullet is about `8200820e` only (re-measured 2026-12-10).** Under the same protocol and the same 125 W
+> cap that build reads **90.83 tok/s** (min 86.93, max 99.35), so the figure reproduces. The **shipped** branch
+> is not that build: `row-split-nospill` carries the exact-sum `ssp`, measures **79.65 tok/s** on the same
+> conditions, and its whole content delta from `main` is one file (`engine/src/hc.cuh`). The exact `ssp` costs
+> **14.0 %** of decode; the +16.5 % above is a float-`ssp` result and must not be quoted for the shipped kernel.
+> Receipts: `eval/g7-hcups.log`, `eval/g7-rsnsp.log` on PER720.
 Greedy reads 168.9 → 103.3 and is **not** comparable across builds (the pre-merge hc kernel loops and its
 drafts are trivially accepted; it is a ceiling, not a rate).
 
@@ -616,7 +623,8 @@ rounding level — and, measured, **the merged kernel's defect is in exactly tha
 `inject` 5.8e-11, `R` zero, `ssp` 10 of 112 entries at T=4, against the row split's 2.448e-07 and one ULP).
 So the rule as written distinguishes the two changes by *which bits* moved, not by magnitude, and the choice
 between them is a policy question rather than a numerical one: the merge was reverted for an unexplained
-arithmetic change that cost 10 % decode; this is an explained one that gains 16.5 %.
+arithmetic change that cost 10 % decode; this is an explained one that gains 16.5 % in the kernel — and, on the
+exact-sum `ssp` that actually ships, **0 % end to end** (79.65 against 79.3; see the re-measurement note above).
 
 **The standard is to become two tiers (Ken, 2026-12-06).** His words: *"This measures quality against a
 previous build, not a gold standard or an independent oracle. I would prefer to measure against a fixed gold
@@ -632,7 +640,10 @@ wrong. So:
    fires its job is to demand a *cause*, not to be the verdict.
 
 Under that the row split ships: the gold certifies the function, the tripwire's firing is explained, and the
-engine is 16.5 % faster. What the record must then carry is that the lane's throughput numbers sit on a
+engine is 16.5 % faster. *(2026-12-10: the gold-and-tripwire reasoning stands and the row split still ships on
+it, but not for throughput — with the exact-sum `ssp` the engine measures 79.65 against 79.3, so it ships for
+determinism and for a reduction that does not depend on block size. See the re-measurement note above.)* What
+the record must then carry is that the lane's throughput numbers sit on a
 slightly different trajectory — measured, same 10 prompts, greedy: first tokens **10/10** identical between
 the two builds and 15/16 on the gate set, with continuations diverging on 6 of 10. **A model-level gold is
 still missing**: llama.cpp's top-50 is independent but its own median KL against itself (0.0433) is larger

@@ -45,7 +45,12 @@ hardware. The kernel trace says where the time goes (current build, 81.1 tok/s t
 
 The `k_hc` re-partition is the measured proof: `H_RG` 2→4, `H_TPRU` 16→8, a **320-thread block** (84 VGPRs with
 116 B/lane spilled at 544 threads; 128 VGPRs and zero spill at 320) took the kernel **117.9 → 61.9 µs at T=3**
-(−47 %) and decode **+16.5 % (79.3 tok/s)** on the same cards. The Q8_0 dense path is the next lever, and the most
+(−47 %). The kernel gain does **not** arrive as decode: the
+exact-sum `ssp` that makes the reduction bit-faithful across block sizes costs **14.0 %**, so the shipped
+320-thread build measures **79.65 tok/s** against 79.3 for the pre-merge — flat, on the same cards, G7
+protocol, 125 W, measured 2026-12-10. The widely quoted "+16.5 %, 92.4 tok/s" belongs to a **float-`ssp`
+variant** of this kernel (`8200820e…`, re-measured at 90.83), which re-baselines the token stream and is not
+what ships. The Q8_0 dense path is the next lever, and the most
 promising: gfx900 has the DP4A int8 dot product and the P100 has none, so that ratio is winnable. Prefill is
 clock-bound at the cap (1,521 → 1,109 tok/s for a 150 → 125 W cut, at 1,280–1,310 MHz of 1,500), so prompt work is
 kernel shape and clocks, not bandwidth.
