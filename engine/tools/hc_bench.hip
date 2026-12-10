@@ -111,6 +111,13 @@ int main(int argc, char** argv) {
     cudaMemcpy(dwinj, hwinj.data(), hwinj.size() * 2, cudaMemcpyHostToDevice);
     cudaMemset(d_scratch, 0, sizeof(float) * sf);
     cudaMemset(d_err, 0, 4);
+    {
+        // a NaN poison instead of 0: `mixed` is a sum of finite floats, so a NaN can only come from
+        // the poison -- an unwritten slot is then countable rather than indistinguishable from 0
+        const unsigned pat = 0x7fc00000u; float nanv; memcpy(&nanv, &pat, 4);
+        std::vector<float> hp((size_t) T * N, nanv);
+        cudaMemcpy(d_mix, hp.data(), sizeof(float) * T * N, cudaMemcpyHostToDevice);
+    }
     if (with_bo) {
         CK(cudaMalloc((void**) &dbo, sizeof(float) * T * N));
         std::vector<float> hbo((size_t) T * N);
@@ -137,6 +144,37 @@ int main(int argc, char** argv) {
         hc_read(dR, dbo, d_ip, d_wn, wd, wu, (no_winj ? nullptr : dwinj), 1e-6f, d_mix, d_inj, d_scratch, d_err, T, (void*) 0, dq8);
     cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { fprintf(stderr, "warm-up: %s\n", cudaGetErrorString(e)); return 1; }
+
+    // HC_REPS=n: run the same call n times from identical inputs and compare `mixed` element-wise.
+    // An FNV hash of mixed is not a determinism oracle -- the buffer carries values near 1e-13 where
+    // one ulp flips the hash -- so the verdict has to be per element, and it has to say where.
+    const int reps = getenv("HC_REPS") ? atoi(getenv("HC_REPS")) : 0;
+    if (reps > 1) {
+        if (with_bo) printf("reps: NOTE bo=1 rewrites R every call, so these calls are not identical inputs\n");
+        std::vector<float> ref((size_t) T * N), cur((size_t) T * N);
+        int ndiff_calls = 0, worst_j = -1; float worst = 0.f;
+        for (int r = 0; r < reps; ++r) {
+            hc_read(dR, dbo, d_ip, d_wn, wd, wu, (no_winj ? nullptr : dwinj), 1e-6f, d_mix, d_inj, d_scratch, d_err, T, (void*) 0, dq8);
+            CK(cudaDeviceSynchronize());
+            cudaMemcpy(cur.data(), d_mix, sizeof(float) * T * N, cudaMemcpyDeviceToHost);
+            if (r == 0) { ref = cur; continue; }
+            int nd = 0;
+            for (size_t j = 0; j < (size_t) T * N; ++j) {
+                if (cur[j] != ref[j]) {
+                    ++nd;
+                    const float d = cur[j] - ref[j] < 0 ? ref[j] - cur[j] : cur[j] - ref[j];
+                    if (d > worst) { worst = d; worst_j = (int) j; }
+                }
+            }
+            if (nd) ++ndiff_calls;
+            printf("reps: call %d vs 1: %d of %d mixed floats differ\n", r + 1, nd, T * N);
+        }
+        if (worst_j >= 0)
+            printf("reps: worst |diff| %.6g at k=%d col=%d (col%%32=%d)\n",
+                   worst, worst_j / N, worst_j % N, worst_j % 32);
+        printf("reps: VERDICT %s -- %d of %d calls differ from the first\n",
+               ndiff_calls ? "NON-DETERMINISTIC" : "deterministic", ndiff_calls, reps - 1);
+    }
 
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);
@@ -173,6 +211,11 @@ int main(int argc, char** argv) {
     const size_t used = hc_scratch_floats(T) - 1;   // the last float is the barrier counter, which moves
     std::vector<float> osc(used);
     cudaMemcpy(om.data(), d_mix, sizeof(float) * T * N, cudaMemcpyDeviceToHost);
+    {
+        size_t never = 0;
+        for (float v : om) { unsigned b; memcpy(&b, &v, 4); never += (b == 0x7fc00000u); }
+        if (never) printf("mixed: %zu of %zu slots NEVER WRITTEN (NaN poison survived)\n", never, om.size());
+    }
     cudaMemcpy(oR.data(), dR, sizeof(float) * T * D, cudaMemcpyDeviceToHost);
     cudaMemcpy(oi.data(), d_inj, sizeof(float) * T * HC, cudaMemcpyDeviceToHost);
     cudaMemcpy(osc.data(), d_scratch, sizeof(float) * used, cudaMemcpyDeviceToHost);
