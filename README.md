@@ -44,13 +44,16 @@ hardware. The kernel trace says where the time goes (current build, 81.1 tok/s t
 | `k_router_route` | 5.1 % | top-8 selection |
 
 The `k_hc` re-partition is the measured proof: `H_RG` 2→4, `H_TPRU` 16→8, a **320-thread block** (84 VGPRs with
-116 B/lane spilled at 544 threads; 128 VGPRs and zero spill at 320) took the kernel **117.9 → 61.9 µs at T=3**
-(−47 %). The kernel gain does **not** arrive as decode: the
-exact-sum `ssp` that makes the reduction bit-faithful across block sizes costs **14.0 %**, so the shipped
-320-thread build measures **79.65 tok/s** against 79.3 for the pre-merge — flat, on the same cards, G7
-protocol, 125 W, measured 2026-12-10. The widely quoted "+16.5 %, 92.4 tok/s" belongs to a **float-`ssp`
-variant** of this kernel (`8200820e…`, re-measured at 90.83), which re-baselines the token stream and is not
-what ships. The Q8_0 dense path is the next lever, and the most
+116 B/lane spilled at 544 threads; 128 VGPRs and zero spill at 320) takes the kernel from **111.0 to 61.8 µs at
+T=3** (−44 %: `hc_bench`, 400 calls, 125 W, measured 2026-12-10). That gain does not reach decode, because the
+exact-sum `ssp` that ships with it — the reduction that no longer depends on block size or codegen — costs more
+than the re-partition wins: the same kernel measures **127.6 µs** with it, and end to end the shipped build reads
+**79.65 tok/s** against **90.83** for the float-`ssp` variant (the float-`ssp` build is 14.0 % faster; put the
+other way, the exact sum costs 12.3 % of decode). So the shipped engine sits at the pre-merge's 79.3, and the
+widely quoted "+16.5 %, 92.4 tok/s" belongs to that float-`ssp` build (`8200820e…`), which re-baselines the token
+stream. Recovering the 12 % is the open performance item, and it is a shape problem rather than an exactness
+problem: the exact sum is presently one serial double chain per slice, where a parallel tree over the same terms
+is bit-identical by construction. The Q8_0 dense path is the next lever, and the most
 promising: gfx900 has the DP4A int8 dot product and the P100 has none, so that ratio is winnable. Prefill is
 clock-bound at the cap (1,521 → 1,109 tok/s for a 150 → 125 W cut, at 1,280–1,310 MHz of 1,500), so prompt work is
 kernel shape and clocks, not bandwidth.

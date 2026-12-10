@@ -593,9 +593,11 @@ FNX_FOLD_ALL=1`, same protocol (3 prompts, 128 new tokens, 5 interleaved rounds,
 > **This bullet is about `8200820e` only (re-measured 2026-12-10).** Under the same protocol and the same 125 W
 > cap that build reads **90.83 tok/s** (min 86.93, max 99.35), so the figure reproduces. The **shipped** branch
 > is not that build: `row-split-nospill` carries the exact-sum `ssp`, measures **79.65 tok/s** on the same
-> conditions, and its whole content delta from `main` is one file (`engine/src/hc.cuh`). The exact `ssp` costs
-> **14.0 %** of decode; the +16.5 % above is a float-`ssp` result and must not be quoted for the shipped kernel.
-> Receipts: `eval/g7-hcups.log`, `eval/g7-rsnsp.log` on PER720.
+> conditions, and its whole delta from `main` in engine code is one file (`engine/src/hc.cuh`). The exact `ssp`
+> makes the float-`ssp` build 14.0 % faster end to end — i.e. it costs 12.3 % of decode — and at the kernel it is
+> worth more than the re-partition: `hc_bench` at T=3 reads **61.8 µs** for the float-`ssp` row split, **111.0**
+> for pre-merge+nospill and **127.6** for the shipped kernel. The +16.5 % above is a float-`ssp` result and must
+> not be quoted for the shipped kernel. Receipts: `eval/g7-hcups.log`, `eval/g7-rsnsp.log` on PER720.
 Greedy reads 168.9 → 103.3 and is **not** comparable across builds (the pre-merge hc kernel loops and its
 drafts are trivially accepted; it is a ceiling, not a rate).
 
