@@ -105,6 +105,11 @@ The Strata and llama.cpp headers are vendored in `third_party/`; a clone is all 
 One geometry per binary (`engine/src/model.hpp`). The CUDA/P100 path (the `CMakeLists.txt`, `cmake`) still builds
 `mi-scream-{2,3,4}` for 2/3/4 cards; it is upstream's and is not the gfx900 path.
 
+**Working on the engine?** [`docs/NOTES.md`](docs/NOTES.md) is the engineer's notebook — the invariants that cost
+a build when broken, what "verified" means here, the dead ends, and the harness quirks. It is split per model and
+per GPU: [`docs/NOTES_QWEN4_35B_A3B_GFX900.md`](docs/NOTES_QWEN4_35B_A3B_GFX900.md) and
+[`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md).
+
 ## Lineage
 
 Strata v0.2.10's `src/split/` → sFNX (John Fink) → [Scream-P100](https://github.com/Megla123/Scream-P100) (Megla123,
