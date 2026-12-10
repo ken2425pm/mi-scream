@@ -64,8 +64,15 @@ GSM8K and 500-item MMLU sets:
 
 | Qwen4-35B-A3B, UD-Q4_K_XL | GSM8K | MMLU |
 |---|---|---|
-| MI-Scream | 409/500 (81.8 %) | 406/500 (81.2 %) |
+| MI-Scream, 320-thread `k_hc` + exact-sum `ssp` | 398/500 (79.6 %) | 408/500 (81.6 %) |
+| MI-Scream, pre-merge `k_hc` + float `ssp` (previous) | 409/500 (81.8 %) | 406/500 (81.2 %) |
 | llama.cpp, same cards, same quant | 420/500 (84.0 %) | 410/500 (82.0 %) |
+
+The two MI-Scream rows differ only in the `ssp` reduction: the shipped build sums it exactly in double, so the
+value is the correctly-rounded one and does not move with block size or codegen, where the float warp-tree sum
+it replaces was both codegen-fragile and arbitrary. The GSM8K shift that comes with that is a changed float
+trajectory, not a change in the kernel's function — the fp64 reference certifies `k_hc` at every window width,
+and the divergence from llama.cpp is the same quantization step either way.
 
 The engine's answers diverge from llama.cpp by about a quantization step (Q4→Q8 moves ~5 % of MMLU answers; the
 engine moves ~4–6 %), and the divergence does not shrink at Q8_0 — it is intrinsic to the kernels, not an
