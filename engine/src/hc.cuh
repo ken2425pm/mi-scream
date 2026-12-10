@@ -19,17 +19,24 @@ namespace {
 // H_SL: the widest slice, whole units of 32 (Flash-Next 12 units = 384 as before, Qwen4-35B 10 = 320: with 384 the last slice of the last
 // row read 64 bytes past the down weights, compute-sanitizer 4 Dec); H_R0: the row groups' split (LR / H_RG)
 constexpr int H_NS = 28, H_SL = (D / 32 + H_NS - 1) / H_NS * 32, H_SPS = H_NS / HC;
-constexpr int H_ROWS = LR + HC, H_RG = 4, H_R0 = LR / H_RG;
+// up: shares of 32 columns (mixed as q8_1 needs its blocks whole), walked over the grid, H_TPRU lanes per column;
+// lane b < LR / 32 takes lo's 32-value block b -- so H_TPRU must be >= LR / 32, and the row split (8 lanes a
+// column, H_RG 4) therefore applies only where LR <= 256. LR = 320 (Flash-Next, 27B) keeps the pre-merge
+// geometry: H_RG 2, H_TPRU 16, the 672-thread block. Without this the 320-row models fail the static_assert
+// below at compile time, which is what shipped in the first cut of the row-split commit.
+constexpr int H_UPC = 32, H_UB = LR / 32;
+constexpr bool HC_ROWS_SPLIT = H_UB <= 8;
+constexpr int H_RG = HC_ROWS_SPLIT ? 4 : 2, H_TPRU = HC_ROWS_SPLIT ? 8 : 16;
+constexpr int H_ROWS = LR + HC, H_R0 = LR / H_RG, H_UPS = N / H_UPC;
 // slice s starts at column unit s * 320 / 28 (a unit: q8's 32 columns), so every stream starts a slice and the slices have 11 or 12 units
 __host__ __device__ __forceinline__ constexpr int hc_col0(int s) { return s * (D / 32) / H_NS * 32; }
-// up: shares of 32 columns (mixed as q8_1 needs its blocks whole), walked over the grid, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
-constexpr int H_UPC = 32, H_TPRU = 8, H_UB = LR / 32, H_UPS = N / H_UPC;
-// H_UPS (the up phase's shares, N / 32 = 64) and H_BLOCKS (H_NS * H_RG = 112) are independent: since the row split the
+// H_UPS (the up phase's shares, N / 32 = 64) and H_BLOCKS (H_NS * H_RG) are independent: since the row split the
 // grid can be larger than the up share space, so the up phase takes a share only if blockIdx.x is inside H_UPS
 // H_DT: the widest of the block's three parts — a row group (H_R0 rows, the last one the inject rows too, H_TPRD lanes a row),
 // one thread per column of the widest slice, and the up lanes plus the one thread that runs the grid barrier. H_RG = 4 makes a
 // group H_R0 + HC rows, so the block is 320 threads rather than 544: gfx900's register file then allows 128 VGPRs a thread where
-// the 544-thread form was held at 84 and spilled ~116 B a lane, and two blocks fit one CU
+// the 544-thread form was held at 84 and spilled ~116 B a lane. One block a CU either way: the exact-sum ssp
+// stages r2[T][H_SL] in shared, which puts the 320-thread form at ~46 KB of LDS, so two would not co-reside
 constexpr int H_TPRD = 4, H_DTR = ((H_R0 + HC) * H_TPRD + 31) / 32 * 32, H_DTU = H_UPC * H_TPRU + 32;
 constexpr int H_DTS = H_SL > H_DTU ? H_SL : H_DTU;
 constexpr int H_DT = H_DTR > H_DTS ? H_DTR : H_DTS, H_BLOCKS = H_NS * H_RG;
