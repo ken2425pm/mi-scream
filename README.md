@@ -70,11 +70,16 @@ The ceiling is HBM bandwidth; closing the 40 % between 0.397x and that line is k
 The engine is scored against the **dataset key**, not against another engine's answers, on the full 500-item
 GSM8K and 500-item MMLU sets:
 
-| Qwen4-35B-A3B, UD-Q4_K_XL | GSM8K | MMLU |
-|---|---|---|
-| MI-Scream, 320-thread `k_hc` + exact-sum `ssp` | 398/500 (79.6 %) | 408/500 (81.6 %) |
-| MI-Scream, pre-merge `k_hc` + float `ssp` (previous) | 409/500 (81.8 %) | 406/500 (81.2 %) |
-| llama.cpp, same cards, same quant | 420/500 (84.0 %) | 410/500 (82.0 %) |
+| Qwen4-35B-A3B, UD-Q4_K_XL | KV | GSM8K | MMLU |
+|---|---|---|---|
+| MI-Scream, 320-thread `k_hc` + exact-sum `ssp` | INT8 | 398/500 (79.6 %) | 408/500 (81.6 %) |
+| MI-Scream, pre-merge `k_hc` + float `ssp` (previous) | INT8 | 409/500 (81.8 %) | 406/500 (81.2 %) |
+| llama.cpp, same cards, same quant | F16 | 420/500 (84.0 %) | 410/500 (82.0 %) |
+
+The KV column is not decoration: llama.cpp scores differently under the two cache types, and the row above
+is its F16-cache arm. Its q8_0-cache arm scores 424/500 (84.8 %) GSM8K and 404/500 (80.8 %) MMLU — better on
+one set, worse on the other. The full grid, every engine and both llama.cpp cache types, is the wiki page
+`queries/mi-scream-release-2026-12-07`.
 
 The two MI-Scream rows differ only in the `ssp` reduction: the shipped build sums it exactly in double, so the
 value is the correctly-rounded one and does not move with block size or codegen, where the float warp-tree sum
