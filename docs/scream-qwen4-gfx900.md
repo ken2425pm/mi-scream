@@ -628,12 +628,10 @@ between them is a policy question rather than a numerical one: the merge was rev
 arithmetic change that cost 10 % decode; this is an explained one that gains 16.5 % in the kernel — and, on the
 exact-sum `ssp` that actually ships, **0 % end to end** (79.65 against 79.3; see the re-measurement note above).
 
-**The standard is to become two tiers (Ken, 2026-12-06).** His words: *"This measures quality against a
-previous build, not a gold standard or an independent oracle. I would prefer to measure against a fixed gold
-standard or oracle. Not previous iterations that might have unknown issues."* The measurements support it —
-the pre-merge capture's own `ssp` moves when *its* codegen moves, so "same bits as the previous build"
-compares against an arbitrary compiled artefact, and the merged kernel was a previous build that was itself
-wrong. So:
+**The standard is two tiers (decided 2026-12-06).** The regressand — a previous build — is not a quality
+standard, and the measurements show why: that build's own `ssp` moves when *its* codegen moves, so "same bits
+as the previous build" compares against an arbitrary compiled artefact, and the merged kernel *was* a
+previous build that was itself wrong. A quality standard has to be fixed and independent of any build. So:
 
 1. **Quality standard — the gold.** For `k_hc`, `ref_hc.py` at every window width with its derived bounds
    ([gfx900-profiling](gfx900-profiling.md) §10). A change ships when it agrees with the gold; a disagreement is a defect and is
