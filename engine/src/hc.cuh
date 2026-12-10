@@ -47,8 +47,10 @@ static_assert(H_UPC * H_TPRU < H_DT && H_UB <= H_TPRU, "the up lanes, and the bl
 __host__ __device__ constexpr unsigned hc_bar_mod(unsigned g) { return 0xffffffffu / g * g; }
 
 #ifdef HC_DBG_RED
-// HC_DBG_RED builds only: r[] per thread and red[] per warp, so a harness can localise an ssp difference to the
-// reduction or to its inputs. Layout: [H_BLOCKS][T][H_DT] r, then [H_BLOCKS][T][H_DT/32] red.
+// HC_DBG_RED builds only. The per-thread r[] and per-warp red[] dump that used to sit here localised an ssp
+// difference through the float reduction; that reduction is gone (the exact sum reads r2[T][H_SL]), so there is
+// nothing left to dump and k_hc no longer writes this buffer. Kept so hc_bench still compiles under -DHC_DBG_RED;
+// re-point it at r2 before using it again.
 __device__ float* g_hc_dbg = nullptr;
 #endif
 
@@ -180,7 +182,6 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     __shared__ __align__(16) float xs[T][H_SL];
     __shared__ __align__(16) Lq xq[T][H_SL];
     __shared__ float xd[T][H_SL / 32];
-    __shared__ float red[T][H_DT / 32];
     __shared__ float r2[T][H_SL];
     HcUp<T, H16>& up = *reinterpret_cast<HcUp<T, H16>*>(&xs[0][0]);
     auto& lq = up.lq;
@@ -216,19 +217,6 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         if (t < H_SL) {
 #pragma unroll
             for (int k = 0; k < T; ++k) r2[k][t] = r[k] * r[k];
-        }
-        if (grp == 0) {
-#pragma unroll
-            for (int k = 0; k < T; ++k) {
-                const float v = wsum(r[k] * r[k]);
-                if (lane == 0) red[k][warp] = v;
-#ifdef HC_DBG_RED
-                if (g_hc_dbg) {
-                    g_hc_dbg[((size_t) vb * T + k) * H_DT + t] = r[k];
-                    if (lane == 0) g_hc_dbg[(size_t) H_BLOCKS * T * H_DT + ((size_t) vb * T + k) * (H_DT / 32) + warp] = v;
-                }
-#endif
-            }
         }
     }
     __syncthreads();
