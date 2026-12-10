@@ -220,13 +220,26 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         }
     }
     __syncthreads();
-    if (grp == 0 && t < T) {
-        // exact double sum of the slice's squared residuals (up to 320 floats fit in 53 bits),
-        // so the ssp is the correctly-rounded sum regardless of how the compiler associates the
-        // adds -- bit-faithful across block sizes (the float warp-tree sum was not).
-        double v = 0.0;
-        for (int i = 0; i < width; ++i) v += (double) r2[t][i];
-        a.ssp[(size_t) t * H_NS + s] = (float) v;
+    if (grp == 0) {
+        // exact double sum of the slice's squared residuals (up to 320 floats fit in 53 bits), so the ssp
+        // is the correctly-rounded sum regardless of how the adds are associated -- bit-faithful across
+        // block sizes (the float warp-tree sum was not). Now one warp per row, 32 lanes over fixed
+        // contiguous blocks and a five-step tree: with an exact sum the association is free, and the serial
+        // chain (T threads, ~300 idle, one dependent FP64 add per element) was the cost.
+        constexpr int NW = H_DT / 32;
+        const int w = t >> 5, ln = t & 31;
+        const int chunk = (width + 31) >> 5;
+        for (int k = w; k < T; k += NW) {
+            const int lo = ln * chunk, hi = lo + chunk < width ? lo + chunk : width;
+            double v = 0.0;
+            for (int i = lo; i < hi; ++i) v += (double) r2[k][i];
+            v += __shfl_down(v, 16);
+            v += __shfl_down(v, 8);
+            v += __shfl_down(v, 4);
+            v += __shfl_down(v, 2);
+            v += __shfl_down(v, 1);
+            if (ln == 0) a.ssp[(size_t) k * H_NS + s] = (float) v;
+        }
     }
     for (int q = warp; q < T * (H_SL / 32); q += H_DT / 32) {
         const int k = q / (H_SL / 32), blk = q % (H_SL / 32);
