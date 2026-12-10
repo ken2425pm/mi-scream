@@ -19,6 +19,11 @@ The original gfx900 port (bicktwister) reported 26–27 tok/s writing and ~368 t
 their machine; the rows above are the 2026-12-05 matched A/B at **150 W** and the Qwen4 work at **125 W**.
 Throughput is always quoted with the power cap it was measured at; on these cards the two are not separable.
 
+**Supported models are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
+geometry is **un-supported**: the code is still in the tree and still builds, but nothing here builds, tests or
+measures it, and the row-split geometry has never been validated at its widths — `engine/src/model.hpp` says so
+at the 27B branch.
+
 ## Status
 
 - **gfx900 (MI-25): verified.** Two MI-25 16 GB, TheRock ROCm 10.3, on PER720.

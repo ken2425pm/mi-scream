@@ -31,6 +31,9 @@ constexpr int NCARD = FNX_NCARD;
 #error "FNX_27B and FNX_Q35: one model a build"
 #endif
 #if FNX_27B
+// NOT SUPPORTED (Ken, 2026-12-10): this engine ships Qwen4-35B-A3B (Q35=1) and Qwen3.8 Flash-Next (Q35=0).
+// The 27B geometry stays in the tree and still builds, but nothing here builds, tests or measures it, and the
+// row-split geometry has never been validated at these widths -- treat it as un-supported, not as removed.
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 64, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
 constexpr int NKH = 16, NVH = 48, HS = 128;            // recurrent: key heads, value heads, head size
