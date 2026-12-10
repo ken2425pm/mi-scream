@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     const bool ulive = t < H_UPC * H_TPRU && uj < H_UB;
     static_assert(H_UPC * H_TPRU < H_DT, "the block's last thread has no up lane (it runs the grid barrier)");
     uint4 wq[HC][2] = {};
-    uint16_t wsh[HC] = {};
+    float wsc[HC] = {};   // the up scale converted at the load, not after the barrier (nospill)
     const auto load_up = [&](int vb) {
         if (ulive)
 #pragma unroll
@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 const uint4* wp = reinterpret_cast<const uint4*>(a.w_up.q + urow * LR + uj * 32);
                 wq[cc][0] = __ldg(wp);
                 wq[cc][1] = __ldg(wp + 1);
-                wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
+                wsc[cc] = f16(__ldg(a.w_up.d + urow * (LR / 32) + uj));
             }
     };
     if (blockIdx.x < H_UPS) load_up(blockIdx.x);   // H_BLOCKS (112) is larger than H_UPS (64): see the up phase
@@ -412,9 +412,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
         __syncthreads();   // the last share is done with gs / ms
         if (!(a.up2 & 1)) load_up(vb);   // FNX_HC_UP2 1: loaded after the last share's dots
     }
-    float wsc[HC];
-#pragma unroll
-    for (int cc = 0; cc < HC; ++cc) wsc[cc] = ulive ? f16(wsh[cc]) : 0.f;
+    // wsc comes from load_up (nospill); a non-ulive lane keeps the 0 initialiser
     // one pass per row k, rolled (see the down part): the lane's block of lo against its block of each stream's row
 #pragma unroll 1
     for (int k = 0; k < T; ++k) {
