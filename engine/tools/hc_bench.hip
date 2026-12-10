@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 #include <algorithm>
 
@@ -45,8 +46,20 @@ int main(int argc, char** argv) {
     std::vector<float> hR((size_t) T * D), hinj((size_t) T * HC), hwn(D);
     std::vector<int8_t> hwq1((size_t) LR * D), hwq2((size_t) D * LR);
     std::vector<uint16_t> hwd1((size_t) LR * (D / 32)), hwd2((size_t) D * (LR / 32)), hwinj((size_t) HC * D);
-    uint32_t s = 12345;
-    auto rnd = [&]() { s = s * 1664525u + 1013904223u; return (int) ((s >> 8) & 0x7f) - 63; };
+    // splitmix64. The old s*1664525+1013904223 LCG returned bits 8..14, so it repeated every
+    // 32768 values while hwq2 is 2,097,152 int8 = 64 periods: weight row urow equalled urow+128,
+    // and every cc*N+dc row (2048 apart) was bit-identical. A harness whose weights repeat cannot
+    // detect a wrong-row read at a multiple of 128 rows, and cannot tell the four streams apart.
+    // Same distribution as before (uniform in [-63, 63]), no short period.
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&]() {
+        s += 0x9E3779B97F4A7C15ull;
+        uint64_t z = s;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z = z ^ (z >> 31);
+        return (int) ((z >> 33) & 0x7f) - 63;
+    };
     for (auto& v : hR) v = (float) rnd() / 64.f;
     for (auto& v : hinj) v = (float) rnd() / 64.f;
     for (auto& v : hwn) v = 1.f + 0.05f * (float) rnd() / 64.f;
@@ -56,6 +69,14 @@ int main(int argc, char** argv) {
     for (auto& v : hwd1) v = to_f16(0.004f);
     for (auto& v : hwd2) v = to_f16(0.004f);
     for (auto& v : hwinj) v = to_f16(0.25f + 0.02f * (float) rnd() / 64.f);
+    // Guard, one line: the old LCG repeated every 32768 values, so weight row urow was bit-identical to
+    // urow+128 and a wrong-row read at a multiple of 128 rows could not be seen. Refuse to run if that
+    // (or plain adjacency) comes back -- a harness that cannot tell the rows apart proves nothing.
+    if (hwq2.size() < (size_t) 129 * LR || !memcmp(hwq2.data(), hwq2.data() + (size_t) 128 * LR, LR) ||
+        !memcmp(hwq2.data(), hwq2.data() + LR, LR)) {
+        fprintf(stderr, "hc_bench: input generator repeats (weight rows identical), refusing to run\n");
+        return 1;
+    }
 
     float *dR, *d_ip, *d_wn, *d_mix, *d_inj, *d_scratch;
     int8_t *dq1, *dq2;
