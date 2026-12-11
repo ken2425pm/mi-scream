@@ -719,6 +719,38 @@ Q8_0, so it mixes precision with layout instead of isolating packing.
 This page carries the outcome of each gate; the run's own numbers and logs go to a `queries/` page
 when G4 passes, and per720-topics gains the Scream row in the same pass.
 
+## The `ssp` as a lane-parallel tree — 92.5 tok/s, measured 2026-12-10
+
+The exact-sum `ssp` was one serial FP64 chain per slice: T threads working, ~300 of the block's threads idle, one
+dependent add per element, on a card whose FP64 rate is a sixteenth of its FP32. The plan to recover its 12.3 % of
+decode was two arms — delete the dead float warp-tree the exact sum had replaced, then re-associate the sum.
+
+- **Arm A, dead code.** The per-warp `wsum` and `red[k][warp]` stores had no reader any more. Deleting them and
+  their LDS array moved nothing: six checksums identical at T=1..16 and kernel time 142.6 → 142.6 µs at T=3, so the
+  compiler had already been removing it. (`893006c`; superseded by arm B, kept for the measurement.)
+- **Arm B, the reduction.** One warp per row: 32 lanes over fixed contiguous blocks of the slice, then a five-step
+  double tree. Same terms, same exact sum, different association — so no bit can move. (`f18233b`.)
+
+| measurement | before | after | |
+|---|---:|---:|---|
+| `hc_bench`, T=3, 200 calls | 142.6 µs | 66.4 µs | −53 % |
+| `hc_bench`, T=8 | 183.8 µs | 123.3 µs | −33 % |
+| `hc_bench`, T=16 | 240.2 µs | 191.7 µs | −20 % |
+| G7 decode, 15 requests, 125 W | 79.77 | **92.5 tok/s** | +17 % |
+| 4K prefill, 3 requests, 125 W | 1,142.7 | 1,144.6 tok/s | flat |
+
+Every gate is identity rather than re-baseline: `mixed`, `R`, `inject`, `part`, `scratch` and `ssp` identical to
+the previous build at T=1..16, and identical token streams on a 100-item GSM8K slice (`e427b022…`) and a 100-item
+MMLU slice (`93932e31…`). The full 500+500 was not re-run — it cannot move if `ssp` is identical, and the plan
+allows the slice as the checksum sanity check.
+
+The two per-prompt aggregates differ (mean of the three prompt medians 92.5, pooled median over the 15 requests
+95.3), so the quoted figure is the conservative one, **92.5 tok/s and +17 %**, with the protocol and the cap beside
+it. Prefill is unchanged, which is the expected shape for a per-token reduction.
+
+Not exercised: `hc_bench` launches only the straight-line form (`grid == H_BLOCKS`), so the walking-grid
+specialization's hash equality across both grid forms is untested.
+
 ## Risks
 
 - **16 GB a card.** The P100 lane runs the same model on the same per-card VRAM, so the fit is likely;

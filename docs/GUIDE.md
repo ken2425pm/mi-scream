@@ -55,7 +55,7 @@ Host settings that matter:
 
 | Model | Measured | Power |
 |---|---|---|
-| Qwen4-35B-A3B, UD-Q4_K_XL — decode | **79.3 tok/s** | 125 W |
+| Qwen4-35B-A3B, UD-Q4_K_XL — decode | **92.5 tok/s** | 125 W |
 | Qwen4-35B-A3B, UD-Q4_K_XL — 4K prefill | **1,162 tok/s** | 125 W |
 | Flash-Next 177B, UD-Q4_K_XL — decode | **31.2 tok/s** | 150 W |
 | Flash-Next 177B — prefill, 3.8–4.0 K | **538.7 tok/s** | 150 W |

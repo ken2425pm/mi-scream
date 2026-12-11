@@ -6,11 +6,11 @@ A HIP port of [Scream-P100](https://github.com/Megla123/Scream-P100)'s two-card 
 across two cards, the experts resident in HBM, the cards' sums meeting in pinned host memory. It runs
 **Qwen4-35B-A3B** and **Qwen3.8 Flash-Next 177B** on 2017-era AMD server cards.
 
-![MI-Scream on 2x MI-25: Qwen4-35B-A3B decode 79.3 tok/s @ 125 W, 4K prefill 1,162 tok/s @ 125 W](hip-gfx900/mi25-scream-results.png)
+![MI-Scream on 2x MI-25: Qwen4-35B-A3B decode 92.5 tok/s @ 125 W, 4K prefill 1,162 tok/s @ 125 W](hip-gfx900/mi25-scream-results.png)
 
 | Model, 2x MI-25 16 GB                  | Measured        | Power | Note                                                       |
 | -------------------------------------- | --------------- | ----- | ---------------------------------------------------------- |
-| Qwen4-35B-A3B, UD-Q4_K_XL — decode     | **79.3 tok/s**  | 125 W | `FNX_ROWS_W`+`FNX_FOLD_ALL`; 57.7 tok/s @ 125 W pre-switch |
+| Qwen4-35B-A3B, UD-Q4_K_XL — decode     | **92.5 tok/s**  | 125 W | +17 % over the exact-`ssp` build it replaces; G7 protocol, 15 requests, mean of the three prompt medians |
 | Qwen4-35B-A3B, UD-Q4_K_XL — 4k prefill | **1,162 tok/s** | 125 W |                                                            |
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
@@ -36,9 +36,10 @@ MI-25 and MI-50 are 16/32 GB HBM2 cards with 484/1024 GB/s of bandwidth that ROC
 left behind. Scream's split engine keeps the experts resident and splits every layer across the cards, which is
 what lets a 35B MoE fit and run at these rates.
 
-On Qwen4 the MI-25 pair decodes at **0.397x** the P100's rate at 125 W (57.7 vs 145.2 tok/s). The HBM ratio is
-**0.661x** (484 vs 732 GB/s), so the card sits at **60 % of its bandwidth line** — and that 40 % gap is **not**
-hardware. The kernel trace says where the time goes (current build, 81.1 tok/s traced / 79.3 unprofiled):
+On Qwen4 the MI-25 pair decodes at **0.637x** the P100's rate at 125 W (92.5 vs 145.2 tok/s). The HBM ratio is
+**0.661x** (484 vs 732 GB/s), so the pair now sits at **96 % of its bandwidth line** — what remains is kernel
+shape, not hardware. The kernel trace that found the slack, taken on the 79.3 tok/s build (81.1 traced / 79.3
+unprofiled):
 
 | family | share | what it is |
 |---|---:|---|
@@ -50,20 +51,26 @@ hardware. The kernel trace says where the time goes (current build, 81.1 tok/s t
 
 The `k_hc` re-partition is the measured proof: `H_RG` 2→4, `H_TPRU` 16→8, a **320-thread block** (84 VGPRs with
 116 B/lane spilled at 544 threads; 128 VGPRs and zero spill at 320) takes the kernel from **111.0 to 61.8 µs at
-T=3** (−44 %: `hc_bench`, 400 calls, 125 W, measured 2026-12-10). That gain does not reach decode, because the
-exact-sum `ssp` that ships with it — the reduction that no longer depends on block size or codegen — costs more
-than the re-partition wins: the same kernel measures **127.6 µs** with it, and end to end the shipped build reads
-**79.65 tok/s** against **90.83** for the float-`ssp` variant (the float-`ssp` build is 14.0 % faster; put the
-other way, the exact sum costs 12.3 % of decode). So the shipped engine sits at the pre-merge's 79.3, and the
-widely quoted "+16.5 %, 92.4 tok/s" belongs to that float-`ssp` build (`8200820e…`), which re-baselines the token
-stream. Recovering the 12 % is the open performance item, and it is a shape problem rather than an exactness
-problem: the exact sum is presently one serial double chain per slice, where a parallel tree over the same terms
-is bit-identical by construction. The Q8_0 dense path is the next lever, and the most
+T=3** (−44 %: `hc_bench`, 400 calls, 125 W, measured 2026-12-10). The exact-sum `ssp` then gave that back: it was
+one serial FP64 chain per slice, so the same kernel measured **127.6 µs** and decode sat at 79.65 against 90.83
+for the float-`ssp` variant — the exact sum cost 12.3 % of decode.
+
+That is closed now, by shape rather than by giving up the exactness. The reduction is one warp per row: 32 lanes
+over fixed contiguous blocks of the slice, then a five-step double tree — the same terms, the same exact sum, a
+different association, so no bit moves. `k_hc` measures **66.4 µs at T=3** and decode reads **92.5 tok/s**, and
+the gates are identity rather than a re-baseline: every checksum identical at T=1..16, and identical token streams
+on 100-item GSM8K and MMLU slices. Prefill is unchanged by it, as a per-token reduction should be.
+
+Do not confuse that with the widely quoted "**+16.5 %, 92.4 tok/s**", which belongs to the float-`ssp` build
+(`8200820e…`) and re-baselines the token stream; the shipped engine's own figure is the 92.5 above.
+
+The Q8_0 dense path is the next lever, and the most
 promising: gfx900 has the DP4A int8 dot product and the P100 has none, so that ratio is winnable. Prefill is
 clock-bound at the cap (1,521 → 1,109 tok/s for a 150 → 125 W cut, at 1,280–1,310 MHz of 1,500), so prompt work is
 kernel shape and clocks, not bandwidth.
 
-The ceiling is HBM bandwidth; closing the 40 % between 0.397x and that line is kernel work, not a hardware wall.
+The ceiling is HBM bandwidth; the pair now sits at 96 % of that line, and what remains of the gap is kernel work,
+not a hardware wall.
 
 ## Correctness
 
