@@ -7,13 +7,14 @@
     "note": "mi-scream, Qwen4-35B-A3B UD-Q4_K_XL, INT8 KV, G7 protocol (15 requests, temp 0.8 seed 1, 128 new tokens), mean of the three per-prompt medians, arm-B ssp reduction"
   },
   "prefill": {
+    "cap_w": 125,
     "100": 182.6,
     "1000": 1092.3,
     "4000": 1142.7,
     "note": "same cell, one request per length, 3 reps, medians, 125 W"
   },
   "accuracy": {
-    "gsm8k": {"score": 398, "n": 500, "note": "arm-B build, INT8 KV, 125 W"},
-    "mmlu": {"score": 408, "n": 500, "note": "arm-B build, INT8 KV, 125 W"}
+    "gsm8k": {"score": 398, "n": 500, "cap_w": 125, "note": "arm-B build, INT8 KV, 125 W"},
+    "mmlu": {"score": 408, "n": 500, "cap_w": 125, "note": "arm-B build, INT8 KV, 125 W"}
   }
 }

@@ -133,8 +133,15 @@ def main() -> int:
             summary.append("   recorded md5 %s — %s" % (g, "same" if md5 == g else "different"))
         rr = refs().get("accuracy", {}).get(s)
         if rr:
-            summary.append("   recorded score %d/%d (%s) — difference %+d"
-                           % (rr["score"], rr["n"], rr.get("note", ""), hits - rr["score"]))
+            if rr.get("cap_w") and abs(rr["cap_w"] - cap) > 1:
+                summary.append("   recorded score %d/%d is at %s W; this run is at %d W — not comparable"
+                               % (rr["score"], rr["n"], rr["cap_w"], cap))
+            elif rr.get("n") != n:
+                summary.append("   recorded score %d/%d (%s) — this run is a %d-item subset, not comparable"
+                               % (rr["score"], rr["n"], rr.get("note", ""), n))
+            else:
+                summary.append("   recorded score %d/%d (%s) — difference %+d"
+                               % (rr["score"], rr["n"], rr.get("note", ""), hits - rr["score"]))
 
     man = C.manifest("accuracy", key, exe=a.exe, exe_sha256=C.sha256(a.exe), model=a.model,
                      kv=a.kv, items=n_items, sets=results)

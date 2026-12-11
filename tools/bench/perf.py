@@ -116,8 +116,13 @@ def main() -> int:
     print(line); summary.append(line)
     r = refs().get("generation", {})
     if r.get("per_prompt_mean_tok_s"):
-        summary.append("  reference (references.json): %.2f at %s W  — difference %+.1f %%"
-                       % (r["per_prompt_mean_tok_s"], r.get("cap_w"), (mean_pp / r["per_prompt_mean_tok_s"] - 1) * 100))
+        if r.get("cap_w") and abs(r["cap_w"] - cap) > 1:
+            summary.append("  reference %.2f tok/s is at %s W; this run is at %d W — not comparable, "
+                           "no difference quoted" % (r["per_prompt_mean_tok_s"], r["cap_w"], cap))
+        else:
+            summary.append("  reference (references.json): %.2f at %s W  — difference %+.1f %%"
+                           % (r["per_prompt_mean_tok_s"], r.get("cap_w"),
+                              (mean_pp / r["per_prompt_mean_tok_s"] - 1) * 100))
 
     summary += ["", "prefill (one request per length, %d reps, medians)" % PREFILL_REPS]
     print()
@@ -128,7 +133,11 @@ def main() -> int:
         print(line); summary.append(line)
         pr = refs().get("prefill", {}).get(str(n))
         if pr:
-            summary.append("        reference %.1f — difference %+.1f %%" % (pr, (med / pr - 1) * 100))
+            if refs().get("prefill", {}).get("cap_w", cap) and abs(refs()["prefill"]["cap_w"] - cap) > 1:
+                summary.append("        reference %.1f is at %s W — not comparable at %d W"
+                               % (pr, refs()["prefill"]["cap_w"], cap))
+            else:
+                summary.append("        reference %.1f — difference %+.1f %%" % (pr, (med / pr - 1) * 100))
 
     man = C.manifest("perf", key, exe=a.exe, exe_sha256=C.sha256(a.exe), model=a.model,
                      kv=a.kv, protocol={"decode": "G7", "rounds": ROUNDS, "max_new": MAXNEW,
