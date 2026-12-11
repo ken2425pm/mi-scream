@@ -9,3 +9,6 @@ __pycache__/
 /models/
 *.gguf
 third_party/strata/.venv/
+
+# bench runs (local only — see tools/bench)
+/results/
