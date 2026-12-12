@@ -13,6 +13,8 @@
 //   segs   >1: the SEG entry with that many matrices of rows/segs each (default 0)
 //   kern   0: k_q8s, the int8 path (default)   1: k_h8, packed fp16, lossy (needs T>=6,
 //          rows>=2048, FNX_DENSE_H=1 and the twin; prints whether dense_h() engaged)
+//          2: an EMPTY kernel at the same grid — entry cost only (`segs` overrides the block
+//          count, so `... 2048 2048 3 300 1 1 2` is 1 block and `... 1 128 2` is 128)
 //
 // Prints per-call µs and an FNV checksum of every output, so a rewritten kernel can be
 // proved bit-identical without a rebuild of the engine and a 36 GB model load.
@@ -45,6 +47,9 @@ static uint64_t fnv(const void* p, size_t n) {
     return h;
 }
 
+// kern=2: the launch with no body — measures entry alone, at the grid the real call uses
+__global__ void k_empty_launch() {}
+
 int main(int argc, char** argv) {
     using namespace fnx;
     const int rows = argc > 1 ? atoi(argv[1]) : 2048;
@@ -56,10 +61,11 @@ int main(int argc, char** argv) {
     const int kern = argc > 7 ? atoi(argv[7]) : 0;   // 0: k_q8s (int8, bit-exact)  1: k_h8 (packed fp16, lossy)
     if (T < 1 || T > MAXT) { fprintf(stderr, "T 1..%d\n", MAXT); return 2; }
     if (rows < 1 || cols < 32 || cols % 32) { fprintf(stderr, "rows >= 1, cols >= 32 and a multiple of 32\n"); return 2; }
-    if (segs < 0 || segs > Q8S_SEGS || segs == 1) { fprintf(stderr, "segs 0 or 2..%d\n", Q8S_SEGS); return 2; }
-    const int nmat = segs ? segs : 1;
-    const int seg_rows = segs ? rows / segs : rows;
-    if (segs && seg_rows * segs != rows) { fprintf(stderr, "rows must divide by segs\n"); return 2; }
+    if (kern != 2 && (segs < 0 || segs > Q8S_SEGS || segs == 1)) { fprintf(stderr, "segs 0 or 2..%d\n", Q8S_SEGS); return 2; }
+    // kern=2 reuses `segs` as a block count, not a matrix count
+    const int nmat = (kern == 2) ? 1 : (segs ? segs : 1);
+    const int seg_rows = (kern == 2) ? rows : (segs ? rows / segs : rows);
+    if (kern != 2 && segs && seg_rows * segs != rows) { fprintf(stderr, "rows must divide by segs\n"); return 2; }
 
     // ---- weights: Q8_0 in the engine's split layout — int8 values, f16 scales per 32-value block
     const size_t nq = (size_t) rows * cols;              // one int8 per element
@@ -143,6 +149,14 @@ int main(int argc, char** argv) {
     int h8_engaged = 0;
 
     auto call = [&]() {
+        if (kern == 2) {
+            // entry alone: an empty kernel at the grid the real call uses (2048 rows at R=2 is
+            // 16 rows a block, so 128 blocks). `segs` overrides the block count, so 1 vs 128
+            // separates pure entry from per-block scheduling.
+            const int blocks = segs > 0 ? segs : (rows + 15) / 16;
+            k_empty_launch<<<blocks, Q8S_THREADS, 0, (cudaStream_t) 0>>>();
+            return;
+        }
         if (kern) {
             // k_h8: packed-fp16 products over the same split weights, taking the int8 twin as
             // activations (dense.cuh:254). dense_h() is the engine's own gate — rows >= 2048,
