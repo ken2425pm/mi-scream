@@ -19,3 +19,6 @@ measure-*.log
 perf-*.log
 build-B/
 build-C/
+
+# measurement logs from the tiling sweep
+*.log
