@@ -294,6 +294,14 @@ def main() -> int:
                   sum(calls[n] for n in agg if family(n) == f)))
             for f in {family(n) for n in agg})}
 
+    man = C.manifest("trace", key, exe=a.exe, exe_sha256=C.sha256(a.exe), model=a.model, kv=a.kv,
+                     requests=a.requests, max_new=a.max_new, answered=len(dones),
+                     window_ms=a.window_ms, kernel_time_us=total_us,
+                     dispatches=sum(calls.values()),
+                     kernels={n: {"us": us, "share": share, "calls": ncalls, "us_per_call": per}
+                              for n, us, share, ncalls, per in rows},
+                     families={n: {"us": us, "share": share, "calls": ncalls, "us_per_call": per}
+                               for n, us, share, ncalls, per in famrows})
     C.write_run(d, man, summary)
     print("\nwrote %s/manifest.json and summary.txt" % d)
     return 0
