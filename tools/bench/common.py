@@ -136,6 +136,9 @@ def manifest(kind: str, key: str, **fields) -> dict:
         "cap_w": read_cap(),
         "draw_w_at_start": read_draw(),
     }
+    m["engine_env"] = {k: v for k, v in sorted(ENGINE_ENV.items()) if k in (
+        "FNX_ROWS_W", "FNX_ROWS_WRB", "FNX_ROWS_BT", "FNX_FOLD", "FNX_KV8", "FNX_ARENA",
+        "FNX_ROUND_MS", "FNX_CKPT_EVERY")}
     m.update(fields)
     return m
 
@@ -164,6 +167,9 @@ ENGINE_ENV = {
     "FNX_PREFETCH": "1", "FNX_PREFETCH_MIN_T": "2", "FNX_PREFETCH_WANT": "2", "FNX_PROF": "0",
     "FNX_QSA_SEL": "1", "FNX_QSA_STAGE": "1", "FNX_QSA_TILE": "1", "FNX_READ_WINDOWS": "144",
     "FNX_ROUND_MS": "27", "FNX_ROUTE_PRIOR": "0", "FNX_ROWS_BT": "128", "FNX_ROWS_G1": "4",
+    # The recorded protocol's expert-row path. Omitting it (as this file did until 2026-12-12) silently
+    # runs the slow default: measured 64.11 tok/s against 92.23 with it, same binary, same cap.
+    "FNX_ROWS_W": "1", "FNX_ROWS_WRB": "16",
     "FNX_SH_IN": "0",
 }
 
