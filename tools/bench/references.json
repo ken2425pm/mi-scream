@@ -1,17 +1,19 @@
 {
-  "_note": "Reference values for the bench scripts. The identity hashes (stream md5s, the hc_bench mixed checksum) are NOT here: they live in the scripts as constants, because a change to them must be a visible code diff. These are performance and accuracy readings — the best current ones — and they legitimately move as the engine improves.",
-  "_updated": "2026-12-10",
+  "_note": "Reference values for the bench scripts. The identity hashes (stream md5s, the hc_bench mixed checksum) are NOT here: they live in the scripts as constants, because a change to them must be a visible code diff. These are performance and accuracy readings — the best current ones — and they legitimately move as the engine improves. Every entry carries the switches it was measured under as well as the cap: a cap alone does not identify a measurement, and a reading taken with FNX_ROWS_W unset is the slow expert-row path, 43.9 % below the same binary with it set.",
+  "_updated": "2026-12-12",
   "generation": {
     "per_prompt_mean_tok_s": 92.54,
     "cap_w": 125,
-    "note": "mi-scream, Qwen4-35B-A3B UD-Q4_K_XL, INT8 KV, G7 protocol (15 requests, temp 0.8 seed 1, 128 new tokens), mean of the three per-prompt medians, arm-B ssp reduction"
+    "switches": "FNX_ROWS_W=1 FNX_ROWS_WRB=16 FNX_FOLD_ALL=1",
+    "note": "mi-scream, Qwen4-35B-A3B UD-Q4_K_XL, INT8 KV, G7 protocol (15 requests, temp 0.8 seed 1, 128 new tokens), mean of the three per-prompt medians, arm-B ssp reduction. Re-measured 2026-12-12 on the shipped binary 2a056506…: 92.02 / 91.99 at 125 W, and 74.37 / 73.93 at 75 W"
   },
   "prefill": {
     "cap_w": 125,
+    "switches": "FNX_ROWS_W=1 FNX_ROWS_WRB=16 FNX_FOLD_ALL=1",
     "100": 182.6,
     "1000": 1092.3,
     "4000": 1142.7,
-    "note": "same cell, one request per length, 3 reps, medians, 125 W"
+    "note": "same cell, one request per length, 3 reps, medians, 125 W; 2026-12-12 re-measurement 193.7 / 1083.3 / 1134.7"
   },
   "accuracy": {
     "gsm8k": {"score": 398, "n": 500, "cap_w": 125, "note": "arm-B build, INT8 KV, 125 W"},
