@@ -56,6 +56,56 @@ FAMILIES = [
 ]
 
 
+
+def table(agg, calls, top, unit="us"):
+    """Rows of (name, us, share, calls, us/call), longest first."""
+    total = sum(agg.values())
+    rows = []
+    for n, ns in sorted(agg.items(), key=lambda kv: -kv[1])[:top]:
+        us = ns / 1e3
+        rows.append((n, us, 100 * ns / total, calls[n], us / calls[n] if calls[n] else 0.0))
+    return rows, total / 1e3
+
+
+def render(rows, total_us, title, meta):
+    out = ["%-44s %10s %7s %8s %9s" % (title[:44], "us", "share", "calls", "us/call")]
+    for n, us, share, calls, per in rows:
+        out.append("%-44s %10.1f %6.1f%% %8d %9.2f" % (n[:44], us, share, calls, per))
+    out.append("%-44s %10.1f %6.1f%%" % ("TOTAL", total_us, 100.0))
+    return out
+
+
+def html_report(rows, famrows, total_us, meta, path):
+    def tbody(rs):
+        return "\n".join(
+            "<tr><td class=n>%s</td><td>%.1f</td><td>%.1f%%</td><td>%d</td><td>%.2f</td></tr>"
+            % (n, us, sh, c, per) for n, us, sh, c, per in rs)
+    doc = """<!doctype html><meta charset=utf-8><title>%(title)s</title>
+<style>
+ body{font:14px/1.5 system-ui,sans-serif;margin:24px;color:#111;background:#fff;max-width:1000px}
+ h1{font-size:19px;margin:0 0 2px} .sub{color:#555;font-size:12px;margin-bottom:18px}
+ table{border-collapse:collapse;width:100%%;margin:10px 0 26px;font-variant-numeric:tabular-nums}
+ th,td{padding:4px 8px;border-bottom:1px solid #e5e5e5;text-align:right;font-size:13px}
+ th{text-align:right;font-weight:600;border-bottom:2px solid #bbb}
+ td.n,th.n{text-align:left;font-family:ui-monospace,monospace;font-size:12.5px}
+ tr:last-child td{font-weight:600;border-top:2px solid #bbb}
+ code{background:#f4f4f4;padding:1px 4px;border-radius:3px;font-size:12px}
+ @media(prefers-color-scheme:dark){body{background:#141414;color:#e8e8e8}
+  td,th{border-color:#333} th{border-bottom-color:#555} code{background:#222}}
+</style>
+<h1>%(title)s</h1><div class=sub>%(meta)s</div>
+<h2 style="font-size:15px">By kernel</h2>
+<table><tr><th class=n>kernel</th><th>µs</th><th>share</th><th>calls</th><th>µs/call</th></tr>
+%(kern)s</table>
+<h2 style="font-size:15px">By family</h2>
+<table><tr><th class=n>family</th><th>µs</th><th>share</th><th>calls</th><th>µs/call</th></tr>
+%(fam)s</table>
+<p class=sub>%(note)s</p>
+""" % dict(title=meta["title"], meta=meta["sub"], kern=tbody(rows), fam=tbody(famrows),
+           note=meta["note"])
+    path.write_text(doc)
+
+
 def family(name: str) -> str:
     for prefix, label in FAMILIES:
         if name.startswith(prefix):
@@ -121,6 +171,32 @@ def aggregate(db: pathlib.Path, top: int = 18, window_ms: float = 0.0):
     return agg, calls
 
 
+
+def present(d, agg, calls, top, window_ms, src, meta_extra=""):
+    fam = {}
+    for n, ns in agg.items():
+        f = family(n)
+        t, c = fam.get(f, (0, 0))
+        fam[f] = (t + ns, c + calls[n])
+    rows, total_us = table(agg, calls, top)
+    famrows, famtotal = table({f: t for f, (t, c) in fam.items()},
+                              {f: c for f, (t, c) in fam.items()}, len(fam))
+    print("\n".join(render(rows, total_us, "kernel", None)))
+    print("\nby family:")
+    print("\n".join(render(famrows, famtotal, "family", None)))
+    win = ("last %.0f ms of dispatch time" % window_ms) if window_ms else "whole run"
+    meta = {
+        "title": "mi-scream kernel profile",
+        "sub": "source: %s &nbsp;·&nbsp; window: %s &nbsp;·&nbsp; %d dispatches &nbsp;·&nbsp; "
+               "dispatch time summed across both cards" % (src, win, sum(calls.values())),
+        "note": meta_extra or ("A profiled run is not a timing measurement: read the times and "
+                               "shares, not a token rate."),
+    }
+    out = d / "report.html"
+    html_report(rows, famrows, total_us, meta, out)
+    print("\nreport: %s" % out)
+    return rows, famrows, total_us
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--exe", default="", help="a profiling build (FNX_EXIT_CLEAN present); required unless --from-db")
@@ -138,19 +214,14 @@ def main() -> int:
     a = ap.parse_args()
 
     if a.from_db:
-        agg, calls = aggregate(pathlib.Path(a.from_db), a.top, a.window_ms)
-        total = sum(agg.values())
-        print("%-44s %9s %7s %8s" % ("kernel", "ms", "share", "calls"))
-        for n, ns in sorted(agg.items(), key=lambda kv: -kv[1])[: a.top]:
-            print("%-44s %9.1f %6.1f%% %8d" % (n[:44], ns / 1e6, 100 * ns / total, calls[n]))
-        fam = {}
-        for n, ns in agg.items():
-            f = family(n)
-            t, c = fam.get(f, (0, 0))
-            fam[f] = (t + ns, c + calls[n])
-        print("\nby family:")
-        for f, (ns, c) in sorted(fam.items(), key=lambda kv: -kv[1][0]):
-            print("  %-38s %9.1f ms %6.1f%%  %6d calls" % (f, ns / 1e6, 100 * ns / total, c))
+        db = pathlib.Path(a.from_db)
+        agg, calls = aggregate(db, a.top, a.window_ms)
+        d = db.parent                      # walk up to the run directory that owns the manifest
+        for _ in range(4):
+            if (d / "manifest.json").exists():
+                break
+            d = d.parent
+        present(d, agg, calls, a.top, a.window_ms, str(db))
         return 0
 
     if not a.exe:
@@ -206,35 +277,23 @@ def main() -> int:
         print("INSTRUMENT FAILED: %s" % e)
         return 2
 
-    total = sum(agg.values())
+    rows, famrows, total_us = present(d, agg, calls, a.top, a.window_ms, "fresh trace")
     summary = ["cell: %s" % key, "exe: %s" % a.exe, "sha256: %s" % C.sha256(a.exe),
                "profiler: %s -f rocpd --kernel-trace, %d requests x %d new tokens"
                % (a.rocprof, a.requests, a.max_new),
-               "kernel time total: %.1f ms over %d dispatches" % (total / 1e6, sum(calls.values())),
-               "", "%-44s %9s %7s %8s" % ("kernel", "ms", "share", "calls")]
-    for n, ns in sorted(agg.items(), key=lambda kv: -kv[1])[: a.top]:
-        summary.append("%-44s %9.1f %6.1f%% %8d"
-                       % (n[:44], ns / 1e6, 100 * ns / total, calls[n]))
-    fam = {}
-    for n, ns in agg.items():
-        f = family(n)
-        t, c = fam.get(f, (0, 0))
-        fam[f] = (t + ns, c + calls[n])
+               "window: %s" % (("last %.0f ms" % a.window_ms) if a.window_ms else "whole run"),
+               "", "%-44s %10s %7s %8s %9s" % ("kernel", "us", "share", "calls", "us/call")]
+    for n, us, share, ncalls, per in rows:
+        summary.append("%-44s %10.1f %6.1f%% %8d %9.2f" % (n[:44], us, share, ncalls, per))
     summary += ["", "by family:"]
-    for f, (ns, c) in sorted(fam.items(), key=lambda kv: -kv[1][0]):
-        summary.append("  %-38s %9.1f ms %6.1f%%  %6d calls" % (f, ns / 1e6, 100 * ns / total, c))
-    for line in summary[3:]:
-        print(line)
-    summary.append("")
-    summary.append("A traced run is not a timing measurement: read shares, not rates.")
+    for n, us, share, ncalls, per in famrows:
+        summary.append("%-44s %10.1f %6.1f%% %8d %9.2f" % (n[:44], us, share, ncalls, per))
+    summary += ["", "A traced run is not a timing measurement: read shares and times, not rates."]
+    fam = {f: c for f, (t, c) in
+           ((f, (sum(ns for n, ns in agg.items() if family(n) == f),
+                  sum(calls[n] for n in agg if family(n) == f)))
+            for f in {family(n) for n in agg})}
 
-    man = C.manifest("trace", key, exe=a.exe, exe_sha256=C.sha256(a.exe), model=a.model, kv=a.kv,
-                     requests=a.requests, max_new=a.max_new, answered=len(dones),
-                     kernel_time_ms=total / 1e6, dispatches=sum(calls.values()),
-                     kernels={n: {"ms": ns / 1e6, "share": ns / total, "calls": calls[n]}
-                              for n, ns in sorted(agg.items(), key=lambda kv: -kv[1])},
-                     families={f: {"ms": t / 1e6, "share": t / total, "calls": c}
-                               for f, (t, c) in fam.items()})
     C.write_run(d, man, summary)
     print("\nwrote %s/manifest.json and summary.txt" % d)
     return 0
