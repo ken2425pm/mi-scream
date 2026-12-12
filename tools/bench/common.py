@@ -235,6 +235,13 @@ class MiScream:
         return recs, p.stdout
 
 
+def tokenize(text: str, tok_bin: str, model: str) -> list[int]:
+    """Prompt ids through the same llama-tokenize the regression harness uses."""
+    out = subprocess.run([tok_bin, "-m", model, "-p", text, "--ids"],
+                         capture_output=True, text=True, check=True).stdout
+    return [int(x) for x in out.strip().splitlines()[-1].strip("[]").split(",")]
+
+
 def toks_per_s(rec: dict) -> float:
     return rec["generated"] / (rec["decode_ms"] / 1000.0) if rec.get("decode_ms") else 0.0
 
