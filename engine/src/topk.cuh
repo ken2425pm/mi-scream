@@ -58,6 +58,11 @@ __global__ void __launch_bounds__(TOPK_THREADS) k_topk_rows(float* __restrict__ 
             const unsigned bin = in ? (k >> shift) & 255u : 256u;
 #if FNX_HIP
             const unsigned peers = (unsigned) __match_any_sync(0xffffffffull, bin);   // HIP wants a 64-bit mask (wave32: the high half is empty)
+// The tensor-core path below is inherited from the CUDA/MFMA lineage. No build in this repository
+// sets FNX_ARCH >= 70 — build.sh hardcodes -DFNX_ARCH=60 as a literal, and CMakeLists.txt does not
+// compile these files at all — so this branch has never been compiled or exercised here. gfx900 and
+// gfx906 have no matrix cores (MFMA starts at gfx908), so wiring it up is a port, not a flag.
+// See docs/NOTES.md, "Dead ends". 
 #elif FNX_ARCH >= 70
             const unsigned peers = __match_any_sync(0xffffffffu, bin);
 #endif

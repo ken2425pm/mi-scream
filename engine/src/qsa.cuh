@@ -344,6 +344,11 @@ __global__ void __launch_bounds__(256) k_idx_score_s(const float* __restrict__ q
     }
 }
 
+// The tensor-core path below is inherited from the CUDA/MFMA lineage. No build in this repository
+// sets FNX_ARCH >= 70 — build.sh hardcodes -DFNX_ARCH=60 as a literal, and CMakeLists.txt does not
+// compile these files at all — so this branch has never been compiled or exercised here. gfx900 and
+// gfx906 have no matrix cores (MFMA starts at gfx908), so wiring it up is a port, not a flag.
+// See docs/NOTES.md, "Dead ends". 
 #if FNX_ARCH >= 70
 // the same for a prompt's rows on the tensor cores: a block takes 16 rows (their 4 heads: 64 rows of q, in f16 high and
 // low halves) against 64 blocks' keys (f16 already), f32 accumulation; each key is read once per 16 rows instead of once

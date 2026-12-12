@@ -18,6 +18,11 @@ static_assert(ATT_QPK <= 16, "a KV head's query heads in one 16-row tile");
 static_assert(AP_THREADS / 32 * 2 * 16 == HD, "eight warps of two 16-column O tiles");
 static_assert(AP_THREADS / 32 * APC <= AP_LDF && APC % 16 == 0, "the S partials of a tile side by side in st");
 
+// The tensor-core path below is inherited from the CUDA/MFMA lineage. No build in this repository
+// sets FNX_ARCH >= 70 — build.sh hardcodes -DFNX_ARCH=60 as a literal, and CMakeLists.txt does not
+// compile these files at all — so this branch has never been compiled or exercised here. gfx900 and
+// gfx906 have no matrix cores (MFMA starts at gfx908), so wiring it up is a port, not a flag.
+// See docs/NOTES.md, "Dead ends". 
 #if FNX_ARCH >= 70
 __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict__ qg, const __half* __restrict__ kc,
                                                         const __half* __restrict__ vc, KvPages g, const int* __restrict__ pos0p,

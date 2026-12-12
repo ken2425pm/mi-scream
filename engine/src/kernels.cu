@@ -1450,6 +1450,11 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
                 int card, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const __half* pl = reinterpret_cast<const __half*>(pooled);
+// The tensor-core path below is inherited from the CUDA/MFMA lineage. No build in this repository
+// sets FNX_ARCH >= 70 — build.sh hardcodes -DFNX_ARCH=60 as a literal, and CMakeLists.txt does not
+// compile these files at all — so this branch has never been compiled or exercised here. gfx900 and
+// gfx906 have no matrix cores (MFMA starts at gfx908), so wiring it up is a port, not a flag.
+// See docs/NOTES.md, "Dead ends". 
 #if FNX_ARCH >= 70
     k_idx_score_tc<<<dim3((max_pools + QSC_KEYS - 1) / QSC_KEYS, (T + QSC_ROWS - 1) / QSC_ROWS), 256, 0, s>>>(q, pl, g, scores, max_pools,
                                                                                                          pos0, T);
@@ -1585,6 +1590,11 @@ size_t attn_prompt_block_floats(int C) { return (size_t) C * ATT_OWN * AP_W; }
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells,
                  const int* n_cells, int card, int C, int r0, int T, float* part, void* st) {
     if (T == 0) return;   // an empty half of a one-row chunk
+// The tensor-core path below is inherited from the CUDA/MFMA lineage. No build in this repository
+// sets FNX_ARCH >= 70 — build.sh hardcodes -DFNX_ARCH=60 as a literal, and CMakeLists.txt does not
+// compile these files at all — so this branch has never been compiled or exercised here. gfx900 and
+// gfx906 have no matrix cores (MFMA starts at gfx908), so wiring it up is a port, not a flag.
+// See docs/NOTES.md, "Dead ends". 
 #if FNX_ARCH >= 70
     k_pf_attn<<<dim3(T, NKVH), AP_THREADS, AP_SMEM, (cudaStream_t) st>>>(qg, reinterpret_cast<const __half*>(kc),
                                                                          reinterpret_cast<const __half*>(vc), g, pos0, cells, n_cells,

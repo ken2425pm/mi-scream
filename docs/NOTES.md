@@ -96,6 +96,20 @@ streams is a fix, even while the mechanism stays open.
 
 ---
 
+**The `FNX_ARCH >= 70` branch is unreachable in this repository, and the IQ3_S count is three, not five.**
+Six sites across five files (`moe_mma.cu`, `kernels.cu` twice, `attn_prompt.cuh`, `qsa.cuh`, `topk.cuh`)
+carry the inherited tensor-core path, and each now says so in a comment. No build here sets
+`FNX_ARCH >= 70`: `build.sh` hardcodes `-DFNX_ARCH=60` as a literal rather than an overridable default, and
+`CMakeLists.txt` does not compile these files at all. Confirmed by preprocessing `moe_mma.cu` with the
+build's own flags — **zero** symbols from `moe_mma_iq.cuh` survive. The branch is kept because it is the
+upstream CUDA/MFMA design, not because it works: gfx900 and gfx906 have no matrix cores (MFMA starts at
+gfx908), so wiring it up is a porting project, not a flag.
+
+Live IQ3_S paths in the HIP build: **three** — `p100_iq_gemm.cuh` (prompt-path tiles), `p100_moe_rows.cuh`
+(the decode row kernel), `tensor_convert.hpp` (host dequant at load). `iq3s_x.cuh` is generic over the
+expert type and contains no `IQ3_S` reference at all; `moe_mma_iq.cuh` is the dead fourth, inside the branch
+above. Anyone counting implementations for a quantisation decision should count three.
+
 ## 4. Harness quirks
 
 - `HC_REPS > 1` with `HC_DUMP_GSRB` unset throws `hc_read: invalid argument` on the second rep; pointing the
