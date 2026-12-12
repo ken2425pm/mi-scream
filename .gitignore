@@ -12,3 +12,10 @@ third_party/strata/.venv/
 
 # bench runs (local only — see tools/bench)
 /results/
+
+# tuning run artefacts
+build-*.log
+measure-*.log
+perf-*.log
+build-B/
+build-C/
