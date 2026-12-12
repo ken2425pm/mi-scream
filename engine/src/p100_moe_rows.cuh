@@ -831,8 +831,12 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
         if (v != 0 && v != 4 && v != 8) throw std::runtime_error("FNX_ROWS_G1: 0, 4 or 8 lanes a gate|up row");
         return v;
     }();
+    // FNX_ROWS_P2_G1=1: phase 2 (the experts copied in for this window) takes the same lanes as phases 0 and 1,
+    // so a copied-in expert's row is summed in the same order as a resident one and lending changes no value.
+    // Default off: the phase-2 block count stays as it was.
+    static const bool p2_g1 = [] { const char* e = std::getenv("FNX_ROWS_P2_G1"); return e && std::atoi(e) != 0; }();
     if constexpr (TabU<TY>::n == 0) {
-        if (g1 && a.phase != 2) {
+        if (g1 && (a.phase != 2 || p2_g1)) {
             if (a.K <= 256) rows_launch_bt<TY, 128, 1>(a, T, njobs_cap, s);
             else if (a.K < 1024 || g1 == 4) rows_launch_bt<TY, 128, 4>(a, T, njobs_cap, s);
             else rows_launch_bt<TY, 128, 8>(a, T, njobs_cap, s);
