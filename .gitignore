@@ -12,3 +12,9 @@ third_party/strata/.venv/
 
 # bench runs (local only — see tools/bench)
 /results/
+
+# gate artefacts: loads, logs, the gate output (kept on disk, not in git)
+*.log
+load-*
+*.done
+p2g1-gate.txt
