@@ -88,6 +88,10 @@ is its F16-cache arm. Its q8_0-cache arm scores 424/500 (84.8 %) GSM8K and 404/5
 one set, worse on the other. The full grid, every engine and both llama.cpp cache types, is the wiki page
 `queries/mi-scream-release-2026-12-07`.
 
+The shipped row above was re-measured on 2026-12-12 with the released binary (`2a056506…`) and reproduced both
+stream gates exactly — `e4109927…` on GSM8K and `69bd3744…` on MMLU — so the scores are the same measurement
+rather than a second estimate of it.
+
 The two MI-Scream rows differ only in the `ssp` reduction: the shipped build sums it exactly in double, so the
 value is the correctly-rounded one and does not move with block size or codegen, where the float warp-tree sum
 it replaces was both codegen-fragile and arbitrary. The GSM8K shift that comes with that is a changed float
@@ -97,6 +101,26 @@ and the divergence from llama.cpp is the same quantization step either way.
 The engine's answers diverge from llama.cpp by about a quantization step (Q4→Q8 moves ~5 % of MMLU answers; the
 engine moves ~4–6 %), and the divergence does not shrink at Q8_0 — it is intrinsic to the kernels, not an
 interaction with the coarse weights. The harness lives in [`tests/`](tests/).
+
+## Reproducing these numbers
+
+[`tools/bench/`](tools/bench/) holds three scripts, all driving the engine directly through its `GEN`/`DONE`
+stdin protocol:
+
+| script | what it does | time |
+|---|---|---|
+| `smoke.sh --exe <bin>` | one load, one greedy answer; `--hc-bench <path>` adds the `k_hc` checksums at T=1..3 | ~2 min |
+| `perf.sh --exe <bin>` | G7 generation (15 requests, temp 0.8 seed 1, 128 tokens) and prefill at 100 / 1k / 4k | ~5 min |
+| `accuracy.sh --exe <bin> --sets gsm8k,mmlu` | the 500-item sets, scored against the dataset key | ~65 min |
+
+Each prints the current cap and draw and asks before running. `--yes` skips the question, not the reading.
+Numbers print beside their references and nothing is adjudicated — a differing value is information, and a
+script exits non-zero only when the instrument could not run.
+
+The two stream md5s are identity gates rather than benchmarks: a re-run of the same build, model and KV type
+proves itself instead of being trusted, and a change to either should appear as a diff in the script. Results
+land in `results/` (gitignored), one directory per engine/quant/KV cell, each carrying the manifest that
+produced it.
 
 ## Build
 
