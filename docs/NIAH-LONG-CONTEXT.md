@@ -94,7 +94,8 @@ The pool binds first, so `FNX_ROPE_SCALE` would not reach 1M on 16 GB cards.
   a single draw cannot separate positional susceptibility from per-fact luck.
 - **The model loops its answer** at high needle counts (3–4× the requested list). The answer budget
   is bounded at ~16 tokens per needle, so `finish=length` means "cap hit", not "answer complete".
-- **One prompt shape**, variant C below. Other shapes do not retrieve on this engine at any length.
+- **One prompt shape**, the one `probe_fmt.py` settled on: `<document>` wrapper plus a single answer
+  cue. Other shapes do not retrieve on this engine at any length.
 - **F16 K/V not measured.** The 8-bit series was completed first; INT8-vs-F16 at a fixed rung is
   the open comparison.
 
