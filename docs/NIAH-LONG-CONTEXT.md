@@ -32,41 +32,35 @@ boilerplate stripping, counted with the model's own tokenizer.
 
 ## Results — 50 needles (multi-key)
 
-50 independent facts, each with its own answer, planted at 1%, 3%, 5% … 99% of the document
-(~2% apart), asked for in one list. One repetition per rung; `seed=0, temperature=0`.
+Fifty independent facts, each with its own answer, planted at 1%, 3%, 5% … 99% of the document
+(~2% apart), asked for in one list. **The same fifty facts are used at every rung** — the generator
+is deliberately not seeded on the context length, so a difference between rungs is attributable to
+length rather than to a fresh draw of fact difficulty. Answer budget 3,200 tokens (64/needle), 8-bit
+K/V, 125 W.
 
-| rung | retrieved | prompt tok | missed at depth |
-|---|---|---|---|
-| 131,072 | **50/50** | 132,233 | — |
-| 262,144 | **49/50** | 263,296 | 63% |
-| 524,288 | **49/50** | 525,443 | 41% |
-| 786,432 | **45/50** | 783,477 | 1%, 11%, 35%, 45%, 69% |
-| 1,048,576 | **DNR** | — | not attempted |
-
-Retrieval is exact to 128K, loses one needle in fifty at 256K and again at 512K, then drops to 90%
-at 768K. **The loss is not linear in context — it is flat, then a step at the top rung.**
-
-A miss is genuine absence, not transcription error: the missing code's 4-digit prefix appears
-nowhere in the output (139–151 codes emitted per answer). Misses are **not** confined to the middle
-of the document, and the deepest needles (85%, 95%) were retrieved.
-
-### Reproduction of the ladder
-
-Every rung was measured twice, in separate engine runs, on the same binary and configuration and
-with the same needle set:
-
-| rung | run 1 | run 2 |
+| rung | retrieved | whole list completed? |
 |---|---|---|
-| 8,192 | 50/50 | 50/50 |
-| 131,072 | 50/50 | 50/50 |
-| 262,144 | 49/50 — 63% | 49/50 — 63% |
-| 524,288 | 49/50 — 41% | 49/50 — 41% |
-| 786,432 | 45/50 — 1, 11, 35, 45, 69% | 45/50 — same five |
+| 131,072 | **50/50** | yes — all 50 in order |
+| 262,144 | **49/50** | no — one fact never emitted; the answer drifted into prose |
+| 524,288 | **50/50** | yes — all 50 in order |
+| 655,360 | **≥44/50** | no — the list restarts mid-cycle |
+| 786,432 | **≥46/50** | no — 3 in order, then scrambled |
+| 1,048,576 | **DNR** | not attempted |
 
-Because `seed=0, temperature=0` is deterministic, agreement across runs confirms the harness is
-**repeatable** — no flaky scoring, no stale-cache replay, no drift between loads. It does not add
-statistical weight: a second independent *sample* needs a different seed (different codes and labels
-at the same positions), which this series does not have.
+**The knee is between 512K and 640K, and it is a breakdown in enumeration rather than a slow leak.**
+Through 512K the model emits all fifty codes in the correct order. At 640K only 12 of the first 50
+emissions are in sequence before the list restarts from the top; at 768K only 3 are. Once the list
+stops completing, `k/N` becomes a **lower bound** (44 and 46 are what appeared inside 3,200 tokens,
+not what could be retrieved given unlimited output) — which is why those two rungs must not be read
+as "640K is worse than 768K". They are both truncated, and they are not comparable to each other.
+
+Fact-level difficulty is visible with a fixed set: `8344-IH` is absent at both 256K and 640K, and is
+the single miss at 256K. So not every miss is a length effect.
+
+Repeat runs, where made, agreed: 512K scored 50/50 at both 3,200 and 6,000 tokens of budget, and
+640K scored ≥44/50 at both. At 768K a 6,000-token budget produced an engine fault
+(`ERR window sync: unspecified launch failure`) while 3,200 tokens completed — the fault did not
+reproduce at the smaller budget.
 
 ## Results — fewer needles
 
@@ -77,6 +71,10 @@ at the same positions), which this series does not have.
 
 At one needle the 768K row is flat across all five depths — no "lost in the middle" at k=1. A
 dropout rate only appears once the model has to find and keep fifty things at once.
+
+This table predates the fixed-fact-set change: those runs seeded each rung separately. The effect
+measured is robust (a single needle is retrieved at every rung and every depth), but the exact rows
+were not re-run under the shared fact set.
 
 ## Cost — measured prefill and decode
 
@@ -107,9 +105,11 @@ The pool binds first, so `FNX_ROPE_SCALE` would not reach 1M on 16 GB cards.
 
 ## Limitations
 
-- **One seed per rung.** Each rung was run twice and the runs agreed, but both use the same seed, so
-  k/N is a sample rather than a rate. At 50 needles this was judged sufficient. At small needle counts
-  a single draw cannot separate positional susceptibility from per-fact luck.
+- **One run per rung**, except 512K and 640K which were run at two answer budgets and agreed. One
+  fact set is shared across rungs, so length is isolated — but a single seed still cannot separate
+  length effects from per-fact difficulty for the rungs that miss.
+- **Truncation bounds the top two rungs.** At 640K and 768K the model never completes a pass of the
+  list, so their k/N figures are lower bounds inside a fixed output budget, not clean scores.
 - **The model loops its answer** at high needle counts (3–4× the requested list). The answer budget
   is bounded at ~16 tokens per needle, so `finish=length` means "cap hit", not "answer complete".
 - **One prompt shape**, the one `probe_fmt.py` settled on: `<document>` wrapper plus a single answer
