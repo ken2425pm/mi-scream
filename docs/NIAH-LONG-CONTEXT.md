@@ -50,6 +50,21 @@ A miss is genuine absence, not transcription error: the missing code's 4-digit p
 nowhere in the output (139–151 codes emitted per answer). Misses are **not** confined to the middle
 of the document, and the deepest needles (85%, 95%) were retrieved.
 
+### Reproduction of the ladder
+
+Two separate runs of the 50-needle ladder were made, both on the same binary and configuration:
+
+- **524,288 was measured twice** (16:27 and 16:55) and returned **49/50 both times**, missing the
+  same needle at 41%.
+- **262,144** was attempted twice: the first attempt failed to instantiate (`ERR instantiate: out of
+  memory`, a VRAM teardown race against the previous load), and the successful re-run gave 49/50.
+  So it carries one usable measurement, not two.
+- 131,072 and 786,432 were run once each; 8,192 twice, 50/50 both times.
+
+Because `seed=0, temperature=0` is deterministic, agreement across runs confirms the harness is
+**repeatable** — it does not add statistical weight. A second independent *sample* needs a different
+seed (different codes and labels at the same positions), which this series does not have.
+
 ## Results — fewer needles
 
 | needles | 128K | 256K | 512K | 768K |
