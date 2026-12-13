@@ -12,3 +12,6 @@ third_party/strata/.venv/
 
 # bench runs (local only — see tools/bench)
 /results/
+
+# compiled bench helpers (rebuild from the .cpp beside them)
+/tools/bench/detok
