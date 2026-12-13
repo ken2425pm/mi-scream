@@ -52,18 +52,21 @@ of the document, and the deepest needles (85%, 95%) were retrieved.
 
 ### Reproduction of the ladder
 
-Two separate runs of the 50-needle ladder were made, both on the same binary and configuration:
+Every rung was measured twice, in separate engine runs, on the same binary and configuration and
+with the same needle set:
 
-- **524,288 was measured twice** (16:27 and 16:55) and returned **49/50 both times**, missing the
-  same needle at 41%.
-- **262,144** was attempted twice: the first attempt failed to instantiate (`ERR instantiate: out of
-  memory`, a VRAM teardown race against the previous load), and the successful re-run gave 49/50.
-  So it carries one usable measurement, not two.
-- 131,072 and 786,432 were run once each; 8,192 twice, 50/50 both times.
+| rung | run 1 | run 2 |
+|---|---|---|
+| 8,192 | 50/50 | 50/50 |
+| 131,072 | 50/50 | 50/50 |
+| 262,144 | 49/50 — 63% | 49/50 — 63% |
+| 524,288 | 49/50 — 41% | 49/50 — 41% |
+| 786,432 | 45/50 — 1, 11, 35, 45, 69% | 45/50 — same five |
 
 Because `seed=0, temperature=0` is deterministic, agreement across runs confirms the harness is
-**repeatable** — it does not add statistical weight. A second independent *sample* needs a different
-seed (different codes and labels at the same positions), which this series does not have.
+**repeatable** — no flaky scoring, no stale-cache replay, no drift between loads. It does not add
+statistical weight: a second independent *sample* needs a different seed (different codes and labels
+at the same positions), which this series does not have.
 
 ## Results — fewer needles
 
@@ -104,8 +107,8 @@ The pool binds first, so `FNX_ROPE_SCALE` would not reach 1M on 16 GB cards.
 
 ## Limitations
 
-- **One draw per rung.** k/N is a sample, not a rate; with `seed=0, temperature=0` a rerun
-  reproduces the identical output. At 50 needles this was judged sufficient. At small needle counts
+- **One seed per rung.** Each rung was run twice and the runs agreed, but both use the same seed, so
+  k/N is a sample rather than a rate. At 50 needles this was judged sufficient. At small needle counts
   a single draw cannot separate positional susceptibility from per-fact luck.
 - **The model loops its answer** at high needle counts (3–4× the requested list). The answer budget
   is bounded at ~16 tokens per needle, so `finish=length` means "cap hit", not "answer complete".
