@@ -38,29 +38,30 @@ is deliberately not seeded on the context length, so a difference between rungs 
 length rather than to a fresh draw of fact difficulty. Answer budget 3,200 tokens (64/needle), 8-bit
 K/V, 125 W.
 
-| rung | retrieved | whole list completed? |
-|---|---|---|
-| 131,072 | **50/50** | yes — all 50 in order |
-| 262,144 | **49/50** | no — one fact never emitted; the answer drifted into prose |
-| 524,288 | **50/50** | yes — all 50 in order |
-| 655,360 | **≥44/50** | no — the list restarts mid-cycle |
-| 786,432 | **≥46/50** | no — 3 in order, then scrambled |
-| 1,048,576 | **DNR** | not attempted |
+**Scored on the first pass.** The model restarts or scrambles its list at long context, and counting
+codes anywhere in the output counts a code recovered on the third retry as a success — which
+inflates the score (at 256K that union reads 49/50). The honest measure is the first pass, ended by
+the model's own first repetition of a code it has already emitted.
 
-**The knee is between 512K and 640K, and it is a breakdown in enumeration rather than a slow leak.**
-Through 512K the model emits all fifty codes in the correct order. At 640K only 12 of the first 50
-emissions are in sequence before the list restarts from the top; at 768K only 3 are. Once the list
-stops completing, `k/N` becomes a **lower bound** (44 and 46 are what appeared inside 3,200 tokens,
-not what could be retrieved given unlimited output) — which is why those two rungs must not be read
-as "640K is worse than 768K". They are both truncated, and they are not comparable to each other.
+| rung | first pass | of 50 retrieved | in order | union (inflated) |
+|---|---|---|---|---|
+| 131,072 | 50 codes | **50/50** | 50 | 50/50 |
+| 262,144 | 25 codes | **25/50** | 13 | 49/50 |
+| 524,288 | 50 codes | **50/50** | 50 | 50/50 |
+| 655,360 | 28 codes | **26/50** | 12 | ≥44/50 |
+| 786,432 | 26 codes | **26/50** | 3 | ≥46/50 |
+| 1,048,576 | — | **DNR** | — | not attempted |
 
-Fact-level difficulty is visible with a fixed set: `8344-IH` is absent at both 256K and 640K, and is
-the single miss at 256K. So not every miss is a length effect.
+128K and 512K completed all fifty in order. Every other rung stopped enumerating after 25–28 codes
+and never recovered the rest. **This is not monotone in context length** — 256K breaks early while
+512K completes — so no knee is claimed and no "knee location" should be quoted from these runs.
+One draw per rung cannot separate a length effect from instability in the model's list behaviour;
+that needs several seeds per rung, which this series does not have.
 
-Repeat runs, where made, agreed: 512K scored 50/50 at both 3,200 and 6,000 tokens of budget, and
-640K scored ≥44/50 at both. At 768K a 6,000-token budget produced an engine fault
-(`ERR window sync: unspecified launch failure`) while 3,200 tokens completed — the fault did not
-reproduce at the smaller budget.
+Fact-level difficulty is visible now that the set is fixed: `8344-IH` is absent at both 256K and
+640K. Repeat runs, where made, agreed exactly — 512K completed 50/50 and 640K broke at 28 codes at
+both 3,200 and 6,000 tokens of budget. At 768K a 6,000-token budget produced an engine fault
+(`ERR window sync: unspecified launch failure`) that did not reproduce at 3,200.
 
 ## Results — fewer needles
 
@@ -108,8 +109,9 @@ The pool binds first, so `FNX_ROPE_SCALE` would not reach 1M on 16 GB cards.
 - **One run per rung**, except 512K and 640K which were run at two answer budgets and agreed. One
   fact set is shared across rungs, so length is isolated — but a single seed still cannot separate
   length effects from per-fact difficulty for the rungs that miss.
-- **Truncation bounds the top two rungs.** At 640K and 768K the model never completes a pass of the
-  list, so their k/N figures are lower bounds inside a fixed output budget, not clean scores.
+- **The first pass is the score, and it can end early for reasons other than length.** At 256K,
+  640K and 768K the model stopped enumerating after 25–28 codes and restarted; the number of codes in
+  that first pass is what is reported, not what it eventually emitted across retries.
 - **The model loops its answer** at high needle counts (3–4× the requested list). The answer budget
   is bounded at ~16 tokens per needle, so `finish=length` means "cap hit", not "answer complete".
 - **One prompt shape**, the one `probe_fmt.py` settled on: `<document>` wrapper plus a single answer
