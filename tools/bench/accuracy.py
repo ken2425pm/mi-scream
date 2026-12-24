@@ -10,6 +10,7 @@ Both are recorded and both are printed beside their references. Nothing is adjud
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -33,6 +34,31 @@ DEFAULT_MERGES = "/media/ken/data/scratch/scream-qwen4-model/tokenizer/merges.tx
 
 GATES = {"gsm8k": "e4109927cbd7f5d91789e456646c1f7d",
          "mmlu": "69bd37442fb457277777d0c4d8ae7143"}
+
+R = None      # tests/regression.py, imported in main() after the environment is set
+
+
+def write_gen(name: str, path: pathlib.Path, limit: int, workers: int = 8) -> list[str]:
+    """GEN lines for one set, tokenised in a pool and written as they arrive.
+
+    Byte-identical in format to tests/regression.py's gen_scream: "GEN <max_new> seed=0
+    temperature=0 <ids>", same tokeniser binary, same dataset order.
+    """
+    global R
+    rows, n = R.load_set(name)
+    if limit:
+        rows = rows[:limit]
+    texts = [R.prompt(name, r) for r in rows]
+    ids = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for k, got in enumerate(pool.map(R.tok_ids, texts), 1):
+            ids.append(got)
+            if k % 50 == 0:
+                print("  tokenised %d/%d %s prompts" % (k, len(texts), name), flush=True)
+    lines = ["GEN %d seed=0 temperature=0 %s" % (n, ",".join(map(str, i))) for i in ids]
+    path.write_text("\n".join(lines) + "\n")
+    print("wrote %s: %d GEN lines (max_new %d)" % (path, len(lines), n), flush=True)
+    return lines
 
 
 def stream_md5(t_lines: list[str]) -> str:
@@ -65,9 +91,11 @@ def main() -> int:
         return 2
     os.environ.update(BASE=str(REPO), TESTS=str(TESTS), MODEL=a.model,
                       LLAMA_TOKENIZE=a.tokenizer, VOCAB=a.vocab, MERGES=a.merges)
+    global R
     try:
-        import regression as R          # prompts, GEN lines, extraction, dataset key
+        import regression               # prompts, GEN lines, extraction, dataset key
         import tokenizers               # noqa: F401  (regression.decode_ids needs it)
+        R = regression
     except ImportError as e:
         print("INSTRUMENT FAILED: %s — run with an interpreter that has `tokenizers` "
               "(BENCH_PYTHON=/home/ken/strata/.venv/bin/python)" % e)
@@ -87,15 +115,17 @@ def main() -> int:
     d = C.run_dir("accuracy", key)
     print("run dir: %s" % d)
 
-    # one engine load for every set: build the GEN lines per set, keep the boundaries
+    # one engine load for every set: build the GEN lines per set, keep the boundaries.
+    # tests/regression.py can write these too, but it tokenises serially and (measured) stalls
+    # without flushing, so the lines are built here: same format, same tokeniser, in a pool,
+    # flushed per item, with the count printed so the log shows progress.
     plan, gen = [], []
     for s in sets:
         genfile = d / ("%s.gen" % s)
-        R.gen_scream(s, str(genfile), limit=a.items)
-        lines = [l for l in genfile.read_text().splitlines() if l.strip()]
+        lines = write_gen(s, genfile, a.items)
         plan.append({"set": s, "n": len(lines), "start": len(gen)})
         gen += lines
-    print("requests: %d (one load)" % len(gen))
+    print("requests: %d (one load)" % len(gen), flush=True)
 
     drv = C.MiScream(a.exe, a.model, a.kv)
     try:
