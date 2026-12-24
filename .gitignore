@@ -21,3 +21,10 @@ third_party/strata/.venv/
 load-*
 *.done
 p2g1-gate.txt
+
+# tuning run artefacts
+build-*.log
+measure-*.log
+perf-*.log
+build-B/
+build-C/

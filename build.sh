@@ -16,7 +16,7 @@ G=${GGML_DIR:-$R/third_party/llama.cpp/ggml}
 rm -rf "$B/strata-inc"; mkdir -p "$B/strata-inc"; cp -r "$STRATA/include" "$B/strata-inc/"
 patch -s -p1 -d "$B/strata-inc" < "$H/strata-intrinsics-wave64.patch"     # wave64: ballot_sync gives each 32-lane half its own bits
 for p in 0 1 2 3 4 5 6 7 8; do printf '#define FNX_KPART %s\n#include "%s/src/kernels.cu"\n' $p "$E" > "$B/tu/kernels_p$p.cu"; done
-export FLAGS="-x hip --offload-arch=gfx900 -std=c++17 -O3 -c -I$B/strata-inc/include/strata/hip_compat -I$B/strata-inc/include -I$H/shim -I$E/src/hip -I$E/src -I$E/tools -I$G/src/ggml-cuda -I$G/src -I$G/include -DFNX_NCARD=2 -DFNX_ARCH=60 -DFNX_27B=0 -DFNX_Q35=$Q35 -DFNX_HOSTRING=1 -DFNX_HIP=1 -DGGML_USE_HIP=1 -DHIPBLAS_V2=1 -DFNX_PF_JOB=96 -DFNX_DIR=\"$E\" -include $E/p100_compat.h -include $E/src/hip/fnx_hip.h -include $H/shim/fnx_gfx900.h -Wno-unused-result"
+export FLAGS="-x hip --offload-arch=gfx900 -std=c++17 -O3 -c -I$B/strata-inc/include/strata/hip_compat -I$B/strata-inc/include -I$H/shim -I$E/src/hip -I$E/src -I$E/tools -I$G/src/ggml-cuda -I$G/src -I$G/include -DFNX_NCARD=2 -DFNX_ARCH=60 -DFNX_27B=0 -DFNX_Q35=$Q35 -DFNX_HOSTRING=1 -DFNX_HIP=1 -DGGML_USE_HIP=1 -DHIPBLAS_V2=1 -DFNX_PF_JOB=96 -DFNX_DIR=\"$E\" -include $E/p100_compat.h -include $E/src/hip/fnx_hip.h -include $H/shim/fnx_gfx900.h -Wno-unused-result ${Q8S_DEFS:-}"
 export B
 echo $E/src/{moe_mma,p100_moe,engine,engine_common,dflash2,prefill,selftest}.cu $B/tu/*.cu $E/src/{gguf,model,store,elastic,session,batch}.cpp $E/tools/sfnx.cpp | tr ' ' '\n' | \
   xargs -P $JOBS -I{} sh -c 'n=$(basename {}); /opt/rocm/bin/hipcc $FLAGS {} -o $B/obj/$n.o > $B/logs/$n.log 2>&1 && echo "  OK   $n" || { echo "  FAIL $n (see $B/logs/$n.log)"; exit 255; }'
