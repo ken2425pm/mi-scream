@@ -317,13 +317,13 @@ __global__ void __launch_bounds__(256) k_idx_score_s(const float* __restrict__ q
 #pragma unroll
                 for (int k = 0; k < 4; ++k) kv[k] = __half22float2(h2[k]);
 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const int dim = c * 8 + 2 * k;
-#pragma unroll
-                    for (int r = 0; r < RMAX; ++r) {
-                        const float qx = qs[(r * QSA_HEADS + h) * QSA_DIM + dim], qy = qs[(r * QSA_HEADS + h) * QSA_DIM + dim + 1];
-                        d[r] = fmaf(qx, kv[k].x, fmaf(qy, kv[k].y, d[r]));
-                    }
+                for (int r = 0; r < RMAX; ++r) {
+                    const float4* qq = reinterpret_cast<const float4*>(qs + (r * QSA_HEADS + h) * QSA_DIM + c * 8);
+                    const float4 qa = qq[0], qb = qq[1];
+                    d[r] = fmaf(qa.x, kv[0].x, fmaf(qa.y, kv[0].y, d[r]));
+                    d[r] = fmaf(qa.z, kv[1].x, fmaf(qa.w, kv[1].y, d[r]));
+                    d[r] = fmaf(qb.x, kv[2].x, fmaf(qb.y, kv[2].y, d[r]));
+                    d[r] = fmaf(qb.z, kv[3].x, fmaf(qb.w, kv[3].y, d[r]));
                 }
             }
 #pragma unroll
@@ -712,7 +712,12 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, 2) k_idx_select_c(const float
     int woff = w0, nc = nv;
     if (nv > ALL) {
         unsigned m = 0;   // 1: the largest of the thread's scores (tid, tid + 1024, ...); none: 0, which bounds nothing wrongly
-        for (int j = tid; j < nv; j += QSA_SEL_THREADS) m = max(m, key[j]);
+        int jm = tid;
+        for (; jm + 3 * QSA_SEL_THREADS < nv; jm += 4 * QSA_SEL_THREADS) {
+            const unsigned a = key[jm], b = key[jm + QSA_SEL_THREADS], c = key[jm + 2 * QSA_SEL_THREADS], e = key[jm + 3 * QSA_SEL_THREADS];
+            m = max(m, max(max(a, b), max(c, e)));
+        }
+        for (; jm < nv; jm += QSA_SEL_THREADS) m = max(m, key[jm]);
         int rank = 0;   // the lanes with a larger maximum (ties: the lower lane first)
 #pragma unroll
         for (int r = 1; r < 32; ++r) {
@@ -727,9 +732,17 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, 2) k_idx_select_c(const float
         L = sw[lane];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) L = min(L, __shfl_xor_sync(FULL, L, o));
-        int cnt = 0;   // 2: the warp's candidates
-        for (int j0 = w0; j0 < w1; j0 += 32) {
-            const int j = j0 + lane;
+        int cnt = 0;   // 2: the warp's candidates (two chunks a step where they fit: two loads in flight)
+        int j2 = w0;
+        for (; j2 + 32 < w1; j2 += 64) {
+            const unsigned ka = key[j2 + lane];
+            const int jb = j2 + 32 + lane;
+            const unsigned kb = jb < w1 ? key[jb] : 0u;
+            cnt += __popc(__ballot_sync(FULL, ka >= L));
+            cnt += __popc(__ballot_sync(FULL, jb < w1 && kb >= L));
+        }
+        for (; j2 < w1; j2 += 32) {
+            const int j = j2 + lane;
             const unsigned k = j < w1 ? key[j] : 0u;
             cnt += __popc(__ballot_sync(FULL, j < w1 && k >= L));
         }
@@ -750,8 +763,30 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, 2) k_idx_select_c(const float
             return;
         }
     }
-    for (int j0 = w0; j0 < w1; j0 += 32) {   // 3: the candidates in index order
-        const int j = j0 + lane;
+    int j3 = w0;
+    for (; j3 + 32 < w1; j3 += 64) {   // 3: the candidates in index order (two chunks a step, in the same order)
+        const int ja = j3 + lane, jb = j3 + 32 + lane;
+        const unsigned ka = key[ja];
+        const unsigned kb = jb < w1 ? key[jb] : 0u;
+        const bool ca = ka >= L;
+        const bool cb = jb < w1 && kb >= L;
+        const unsigned mka = __ballot_sync(FULL, ca);
+        const unsigned mkb = __ballot_sync(FULL, cb);
+        if (ca) {
+            const int i = woff + __popc(mka & ((1u << lane) - 1u));
+            ck[i] = ka;
+            cj[i] = ja;
+        }
+        woff += __popc(mka);
+        if (cb) {
+            const int i = woff + __popc(mkb & ((1u << lane) - 1u));
+            ck[i] = kb;
+            cj[i] = jb;
+        }
+        woff += __popc(mkb);
+    }
+    for (; j3 < w1; j3 += 32) {
+        const int j = j3 + lane;
         const unsigned k = j < w1 ? key[j] : 0u;
         const bool c = j < w1 && k >= L;
         const unsigned mk = __ballot_sync(FULL, c);
