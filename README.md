@@ -6,17 +6,21 @@ A HIP port of [Scream-P100](https://github.com/Megla123/Scream-P100)'s two-card 
 across two cards, the experts resident in HBM, the cards' sums meeting in pinned host memory. It runs
 **Qwen4-35B-A3B** and **Qwen3.8 Flash-Next 177B** on 2017-era AMD server cards.
 
-![MI-Scream on 2x MI-25: Qwen4-35B-A3B decode 92.5 tok/s @ 125 W, 4K prefill 1,162 tok/s @ 125 W](hip-gfx900/mi25-scream-results.png)
+![MI-Scream on 2x MI-25: Qwen4-35B-A3B decode 92.5 tok/s @ 125 W, 4K prefill 1,162 tok/s @ 125 W (card art, the 2026-12-12 figures)](hip-gfx900/mi25-scream-results.png)
 
 | Model, 2x MI-25 16 GB                  | Measured        | Power | Note                                                       |
 | -------------------------------------- | --------------- | ----- | ---------------------------------------------------------- |
-| Qwen4-35B-A3B, UD-Q4_K_XL — decode     | **92.5 tok/s**  | 125 W | +17 % over the exact-`ssp` build it replaces; G7 protocol, 15 requests, mean of the three prompt medians |
-| Qwen4-35B-A3B, UD-Q4_K_XL — 4k prefill | **1,162 tok/s** | 125 W |                                                            |
+| Qwen4-35B-A3B, UD-Q4_K_XL — decode     | **92.4 tok/s**  | 125 W | +17 % over the exact-`ssp` build it replaces; G7 protocol, 15 requests, mean of the three prompt medians (re-measured 2026-12-24: 92.41) |
+| Qwen4-35B-A3B, UD-Q4_K_XL — 4k prefill | **1,132 tok/s** | 125 W | median of 3 reps (1,093–1,161), re-measured 2026-12-24     |
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
 
 The original gfx900 port (bicktwister) reported 26–27 tok/s writing and ~368 tok/s prefill at a **120 W** cap on
 their machine; the rows above are the 2026-12-05 matched A/B at **150 W** and the Qwen4 work at **125 W**.
+The two Qwen4 rows are the 2026-12-24 re-measure on `main` (binary `89062b90…`, `tools/bench/perf.sh`, 125/125 W,
+INT8 KV): G7 decode 92.41 tok/s mean of the three prompt medians (95.30 / 96.62 / 85.30; pooled median 95.30,
+n=15); prefill medians 193.9 (100 tok), 1,085.0 (1k), 1,132.0 (4k) tok/s. The bench's recorded references are
+92.54 / 182.6 / 1,092.3 / 1,142.7.
 Throughput is always quoted with the power cap it was measured at; on these cards the two are not separable.
 
 **Supported models are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
@@ -36,7 +40,7 @@ MI-25 and MI-50 are 16/32 GB HBM2 cards with 484/1024 GB/s of bandwidth that ROC
 left behind. Scream's split engine keeps the experts resident and splits every layer across the cards, which is
 what lets a 35B MoE fit and run at these rates.
 
-On Qwen4 the MI-25 pair decodes at **0.637x** the P100's rate at 125 W (92.5 vs 145.2 tok/s). The HBM ratio is
+On Qwen4 the MI-25 pair decodes at **0.636x** the P100's rate at 125 W (92.4 vs 145.2 tok/s). The HBM ratio is
 **0.661x** (484 vs 732 GB/s), so the pair now sits at **96 % of its bandwidth line** — what remains is kernel
 shape, not hardware. The kernel trace that found the slack, taken on the 79.3 tok/s build (81.1 traced / 79.3
 unprofiled):
@@ -57,12 +61,12 @@ for the float-`ssp` variant — the exact sum cost 12.3 % of decode.
 
 That is closed now, by shape rather than by giving up the exactness. The reduction is one warp per row: 32 lanes
 over fixed contiguous blocks of the slice, then a five-step double tree — the same terms, the same exact sum, a
-different association, so no bit moves. `k_hc` measures **66.4 µs at T=3** and decode reads **92.5 tok/s**, and
+different association, so no bit moves. `k_hc` measures **66.4 µs at T=3** and decode reads **92.4 tok/s**, and
 the gates are identity rather than a re-baseline: every checksum identical at T=1..16, and identical token streams
 on 100-item GSM8K and MMLU slices. Prefill is unchanged by it, as a per-token reduction should be.
 
 Do not confuse that with the widely quoted "**+16.5 %, 92.4 tok/s**", which belongs to the float-`ssp` build
-(`8200820e…`) and re-baselines the token stream; the shipped engine's own figure is the 92.5 above.
+(`8200820e…`) and re-baselines the token stream; the shipped engine's own figure is the decode row above.
 
 The Q8_0 dense path is the next lever — the largest kernel family in the decode window (33 % on the post-`ssp`
 build; [`docs/gfx900-profiling.md`](docs/gfx900-profiling.md) §8) — but not through a hardware int8 dot: gfx900
@@ -94,7 +98,8 @@ one set, worse on the other. The full grid, every engine and both llama.cpp cach
 
 The shipped row above was re-measured on 2026-12-12 with the released binary (`2a056506…`) and reproduced both
 stream gates exactly — `e4109927…` on GSM8K and `69bd3744…` on MMLU — so the scores are the same measurement
-rather than a second estimate of it.
+rather than a second estimate of it. On 2026-12-24 the same 500 + 500 were run on the merged `main` (binary
+`89062b90…`) and reproduced both scores and both gates again: 398/500 `e4109927…`, 408/500 `69bd3744…`.
 
 The two MI-Scream rows differ only in the `ssp` reduction: the shipped build sums it exactly in double, so the
 value is the correctly-rounded one and does not move with block size or codegen, where the float warp-tree sum
