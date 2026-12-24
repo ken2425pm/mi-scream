@@ -63,9 +63,10 @@ of the switches. Sections "The switch A/B after the merge" and "The hc arm" belo
   the split live and re-baseline); `2026-12-06_per720_khc-evening-handoff.md` (the night's measurements,
   p00, the CPU reference); `2026-12-06_per720_scream-qwen4-hc-handoff.md` (the morning's orientation and traps)
   — the state, the harness, the `H_RG` experiment and every trap, written for a fresh session.
-- **Next lever:** `k_q8s`. It reports LDS 0 (pure streaming), the work is integer-dot shaped, and gfx900
-  has DP4A while GP100 has none — the one place this card should be ahead of the 0.661 bandwidth ratio
-  rather than behind it.
+- **Next lever:** `k_q8s`. It reports LDS 0 (pure streaming) and the work is integer-dot shaped, but
+  gfx900 has no dot instruction — `strata_hip.h` emulates `dp4a` in four multiplies (see
+  [gfx900-profiling](gfx900-profiling.md) §8) — and its compile-time tiling choices were measured null
+  ([NOTES_Q8S_TUNING.md](NOTES_Q8S_TUNING.md)); the lever is the ~15 µs fixed cost per call.
 
 **Context (Ken, 2026-12-06).** Upstream's Qwen4 profile is **786,432** tokens and ours is **32,768**,
 deliberately, to match the Flash-Next matched A/B on this box (per720-scream-vs-strata-ab-2026-12-05:
@@ -308,7 +309,8 @@ matched cap shows it. Decode should track HBM bandwidth above all: MI-25 484 GB/
 phase behaves. Prefill is the opposite and must not be read off the bandwidth ratio: it fell **1,521 → 1,109
 (−27 %) for that same cut**, and ran at 1,280–1,310 MHz of a 1,500 MHz maximum, i.e. **clock-bound at the
 cap**, not memory-bound. The hardware it is clock-bound on is the faster of the two — 12.29 vs 9.3 TFLOP/s
-FP32 and 24.6 vs 18.7 FP16 (and GP100 has no DP4A int8 dot product at all), so on quantized GEMM MI-25's
+FP32 and 24.6 vs 18.7 FP16 (neither card has a hardware int8 dot product: `dp4a` is emulated on gfx900 and
+absent on GP100), so on GEMM MI-25's
 nominal advantage is at least the 1.32× — and at the 150 W cap this box measured **1,521 tok/s = 0.90×** the
 P100's 1,681 on one reading. Its landing on the bandwidth ratio at 125 W is the clock limit crossing the
 memory line, not a wall: prompt work is still there to win, but it is kernel shape and clocks, not

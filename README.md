@@ -64,8 +64,12 @@ on 100-item GSM8K and MMLU slices. Prefill is unchanged by it, as a per-token re
 Do not confuse that with the widely quoted "**+16.5 %, 92.4 tok/s**", which belongs to the float-`ssp` build
 (`8200820e…`) and re-baselines the token stream; the shipped engine's own figure is the 92.5 above.
 
-The Q8_0 dense path is the next lever, and the most
-promising: gfx900 has the DP4A int8 dot product and the P100 has none, so that ratio is winnable. Prefill is
+The Q8_0 dense path is the next lever — the largest kernel family in the decode window (33 % on the post-`ssp`
+build; [`docs/gfx900-profiling.md`](docs/gfx900-profiling.md) §8) — but not through a hardware int8 dot: gfx900
+has **no dot-product instruction** (`__builtin_amdgcn_sdot4` refuses to compile for gfx900; `strata_hip.h`
+takes the four-multiply path, emitted as `v_mul_i32_i24_sdwa`), and the compile-time tiling choices were
+measured null ([`docs/NOTES_Q8S_TUNING.md`](docs/NOTES_Q8S_TUNING.md)): the two hot variants sit near 60 % of
+the bandwidth line because of a ~15 µs fixed cost per call, not their tiling. Prefill is
 clock-bound at the cap (1,521 → 1,109 tok/s for a 150 → 125 W cut, at 1,280–1,310 MHz of 1,500), so prompt work is
 kernel shape and clocks, not bandwidth.
 
@@ -104,7 +108,7 @@ interaction with the coarse weights. The harness lives in [`tests/`](tests/).
 
 ## Reproducing these numbers
 
-[`tools/bench/`](tools/bench/) holds three scripts, all driving the engine directly through its `GEN`/`DONE`
+[`tools/bench/`](tools/bench/) holds the instruments, all driving the engine directly through its `GEN`/`DONE`
 stdin protocol:
 
 | script | what it does | time |
@@ -112,6 +116,13 @@ stdin protocol:
 | `smoke.sh --exe <bin>` | one load, one greedy answer; `--hc-bench <path>` adds the `k_hc` checksums at T=1..3 | ~2 min |
 | `perf.sh --exe <bin>` | G7 generation (15 requests, temp 0.8 seed 1, 128 tokens) and prefill at 100 / 1k / 4k | ~5 min |
 | `accuracy.sh --exe <bin> --sets gsm8k,mmlu` | the 500-item sets, scored against the dataset key | ~65 min |
+| `trace.sh --exe <bin>` | kernel time by family through `rocprofv3` (`--window-ms` restricts to the last N ms of dispatch, `--from-db` re-aggregates a finished trace); writes a `report.html` — see [`docs/gfx900-profiling.md`](docs/gfx900-profiling.md) | one load |
+| `niah.py --exe <bin> --lengths 131072,262144,524288 --depths 0,20,50,80,100 [--hop 1\|3]` | needle-in-a-haystack retrieval at depth, scored on the returned token ids — see [`docs/NIAH-LONG-CONTEXT.md`](docs/NIAH-LONG-CONTEXT.md) | one load per length |
+
+`trace.sh` needs a binary that carries the `FNX_EXIT_CLEAN` gate — every build from this tree has it — and
+sets the switch itself; the shipped default exit is still `std::_Exit`, which skips the profiler's finalisers.
+Each engine load reads the whole model from disk unless `FNX_KEEP_PAGE_CACHE=1` ([`docs/SWITCHES.md`](docs/SWITCHES.md),
+off by default) keeps its pages in RAM: 116 s cold to 52–54 s warm on PER720 (18.1 GB from the page cache).
 
 Each prints the current cap and draw and asks before running. `--yes` skips the question, not the reading.
 Numbers print beside their references and nothing is adjudicated — a differing value is information, and a
@@ -145,6 +156,9 @@ One geometry per binary (`engine/src/model.hpp`). The CUDA/P100 path (the `CMake
 a build when broken, what "verified" means here, the dead ends, and the harness quirks. It is split per model and
 per GPU: [`docs/NOTES_QWEN4_35B_A3B_GFX900.md`](docs/NOTES_QWEN4_35B_A3B_GFX900.md) and
 [`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md).
+Every `FNX_*` switch is in [`docs/SWITCHES.md`](docs/SWITCHES.md), a first run in
+[`docs/GUIDE.md`](docs/GUIDE.md), the Q8_0 tiling null in [`docs/NOTES_Q8S_TUNING.md`](docs/NOTES_Q8S_TUNING.md),
+the long-context retrieval ladder in [`docs/NIAH-LONG-CONTEXT.md`](docs/NIAH-LONG-CONTEXT.md).
 
 ## Lineage
 

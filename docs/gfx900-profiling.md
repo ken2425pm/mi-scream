@@ -269,8 +269,11 @@ is only valid for the binary and protocol it was taken on.
 
 **The three long poles on this card are hc (30 %), the Q8_0 dense path (30 %) and the expert rows (12 %)** —
 `k_ring` is fourth at 6.9 %, the router fifth at 5.1 %. They are not equivalent work: hc is a
-wave64 kernel redesign (174 launches a round, 5.6–7.2 KB LDS); `k_q8s` is memory-driving integer-dot
-territory where gfx900 has DP4A and GP100 has none, so it is the likeliest place to beat the P100's ratio;
+wave64 kernel redesign (174 launches a round, 5.6–7.2 KB LDS); `k_q8s` is integer-dot territory where
+**gfx900 has no dot instruction either** — `strata_hip.h` excludes it from `__builtin_amdgcn_sdot4` and the
+shim takes the four-multiply path (the shipped object shows 67,456 `v_mul_i32_i24_sdwa`, zero `v_bfe_i32`), so
+it is an emulated exact integer matvec, and its compile-time tiling choices were measured null
+([NOTES_Q8S_TUNING.md](NOTES_Q8S_TUNING.md));
 the expert rows are already half-taken by `FNX_ROWS_W`; and `k_ring` is an engine-architecture cost (no P2P
 on this box) rather than a kernel tune.
 
