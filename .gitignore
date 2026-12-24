@@ -15,3 +15,9 @@ third_party/strata/.venv/
 
 # compiled bench helpers (rebuild from the .cpp beside them)
 /tools/bench/detok
+
+# gate artefacts: loads, logs, the gate output (kept on disk, not in git)
+*.log
+load-*
+*.done
+p2g1-gate.txt
