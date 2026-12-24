@@ -1203,5 +1203,9 @@ int main(int argc, char** argv) {
         fail(ex);
     }
     std::fflush(stdout);
+    // FNX_EXIT_CLEAN=1 leaves through exit() so a profiler's atexit finaliser runs; the shipped
+    // default keeps _Exit, which skips handlers and destructors (freeing the pinned conversation
+    // cache takes minutes). Profiling only — it changes the exit path, not a single kernel.
+    if (std::getenv("FNX_EXIT_CLEAN")) std::exit(0);
     std::_Exit(0);
 }
