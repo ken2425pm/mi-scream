@@ -119,11 +119,11 @@ void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, cons
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st);
 // the same over a prompt chunk of C rows (y32 only, no snapshots): ctl is the chunk's (position, tag) list, its ng groups
-// of MAXT rows from ctl[2]; xc (C rows of ch), sq (C x nv x 4) and chw (gdn_prompt_work_floats: the sub-chunk path's
+// of MAXT rows from ctl[2]; xc (C rows of ch) and chw (gdn_prompt_work_floats: the sub-chunk path's
 // state-free parts, FNX_PF_GDN_CHUNK) are scratch
 void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a,
                 const float* nw, float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc,
-                float* sq, float* y32, float* chw, void* st);
+                float* y32, float* chw, void* st);
 size_t gdn_prompt_work_floats(int C, int nv);
 
 

@@ -2174,10 +2174,9 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
 }
 
 void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* convw, const float* dt, const float* a, const float* nw,
-                float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc, float* sq, float* y32,
+                float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc, float* y32,
                 float* chw, void* st) {
     cudaStream_t s = (cudaStream_t) st;
-    (void) sq;   // the row path's per-block square sums are gone: k_gdn_pf_norm makes the row's sum itself
     const int ch = (2 * nk + nv) * HS;
     k_gdn_pf_conv<<<dim3(2 * nk + nv, C), HS, 0, s>>>(qkvz, hist, convw, ctl, xc, nk, nv);
     k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);

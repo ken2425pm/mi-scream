@@ -541,7 +541,7 @@ struct Engine::Pf {
     int *topi, *cnt, *jbase, *njobs;
     BigJob *jobs_gu, *jobs_dn;
     float *qkvz, *ab, *y32;
-    float *gdn_xc, *gdn_sq;           // the recurrent core's conv outputs (rows of ch) and output square sums
+    float* gdn_xc;                    // the recurrent core's conv outputs (rows of ch)
     float* gdn_ch;                    // its sub-chunks' state-free parts (gdn_prompt_work_floats)
     // the chunk sums on the copy engines (FNX_PF_RING_SM=1: the SM ring instead): f16 rows in parts of the chunk,
     // two sets by the sum's parity; flags [2 sets][PF_RING_STEPS], set by the previous card's stream (seq: the sum's number)
@@ -1306,7 +1306,6 @@ void Engine::prefill_alloc() {
             p->ab = a.take<float>((size_t) pf_c_ * 2 * w.nv());
             p->y32 = a.take<float>((size_t) pf_c_ * w.nv() * HS);
             p->gdn_xc = a.take<float>((size_t) pf_c_ * w.conv_ch());
-            p->gdn_sq = a.take<float>((size_t) pf_c_ * w.nv() * 4);
             p->gdn_ch = a.take<float>(gdn_prompt_work_floats(pf_c_, w.nv()));
         };
         auto ple_set = [&](Arena& a) {
@@ -2121,7 +2120,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
                         pf_prof_mark(b, PF_GDN);
                         gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
-                                   p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
+                                   p.gdn_xc, p.y32, p.gdn_ch, s);
                         pf_prof_mark(b, PF_OUT);
                         pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
                     } else {
@@ -2348,7 +2347,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_sgemm(p, L.ab, 2 * nv, N, p.mixed, C, p.ab, 2 * nv);
                     pf_prof_mark(b, PF_GDN);
                     gdn_prompt(p.qkvz, p.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], p.ctl, ng, w.nk, nv, w.vmap, C, eps,
-                               p.gdn_xc, p.gdn_sq, p.y32, p.gdn_ch, s);
+                               p.gdn_xc, p.y32, p.gdn_ch, s);
                     pf_prof_mark(b, PF_OUT);
                     pf_dense(p, L.ssm_out.s, N, nv * HS, p.y32, C, p.bo_a, N, s);
                 } else {
