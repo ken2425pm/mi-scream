@@ -657,6 +657,32 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
         // f16 accumulation and output (llama.cpp's COMPUTE_16F on a V100), then to f32
         const __half one = __float2half(1.0f), zero = __float2half(0.0f);
         __half* tmp = reinterpret_cast<__half*>(p.up32);   // up32 is free outside the hc read
+        // FNX_PF_SOL bitmask: rocBLAS solution -603981728 for the dense prompt GEMM shapes where the library
+        // default picks a slower kernel (pf_solutions.cpp, C=4096): 1 = qkvz 6144x2048, 2 = out/wo 2048x2048,
+        // 4 = k/v + shared gu 512x2048. Other shapes / C stay on the default.
+        static const int pf_sol = (int) env_int("FNX_PF_SOL", 0);
+        long long sol = 0;
+        if (pf_sol && C == 4096) {
+            if ((pf_sol & 1) && rows == 6144 && cols == 2048) sol = -603981728;
+            if ((pf_sol & 2) && rows == 2048 && cols == 2048) sol = -603981728;
+            if ((pf_sol & 4) && rows == 512 && cols == 2048) sol = -603981728;
+        }
+        if (sol) {
+            if (std::getenv("FNX_PF_SOL_LOG")) {   // confirm the gated path ran, each shape once
+                static std::set<std::tuple<int, int, int>> seen;
+                if (seen.insert({rows, cols, C}).second)
+                    std::fprintf(stderr, "pf_gemm: FNX_PF_SOL solution %lld for rows %d cols %d C %d\n", sol, rows, cols, C);
+            }
+            static rocblas_handle rbh[2] = {nullptr, nullptr};
+            int dv = 0; cudaGetDevice(&dv); dv &= 1;
+            if (!rbh[dv]) rocblas_create_handle(&rbh[dv]);
+            rocblas_set_stream(rbh[dv], s);
+            const rocblas_status rst = rocblas_gemm_ex(rbh[dv], rocblas_operation_transpose, rocblas_operation_none,
+                rows, C, cols, &one, W, rocblas_datatype_f16_r, cols, X, rocblas_datatype_f16_r, cols, &zero,
+                tmp, rocblas_datatype_f16_r, rows, tmp, rocblas_datatype_f16_r, rows, rocblas_datatype_f16_r,
+                rocblas_gemm_algo_solution_index, sol, 0);
+            if (rst != rocblas_status_success) throw std::runtime_error("pf gemm (rocblas solution) failed: " + std::to_string((int) rst));
+        } else
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, CUDA_R_16F, cols, X, CUDA_R_16F, cols, &zero, tmp,
                          CUDA_R_16F, rows, CUBLAS_COMPUTE_16F, algo), "gemm f16");
         if (pf_conv() & 1) k_f16_f32_v<<<grid_for((size_t) rows * C), 256, 0, s>>>(tmp, C, rows, out, ldo);
