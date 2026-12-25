@@ -21,6 +21,11 @@ The two Qwen4 rows are the 2026-12-24 re-measure on `main` (binary `89062b90…`
 INT8 KV): G7 decode 92.41 tok/s mean of the three prompt medians (95.30 / 96.62 / 85.30; pooled median 95.30,
 n=15); prefill medians 193.9 (100 tok), 1,085.0 (1k), 1,132.0 (4k) tok/s. The bench's recorded references are
 92.54 / 182.6 / 1,092.3 / 1,142.7.
+The 2026-12-25 prefill merge (six prompt-path changes: vectorised hc prep/mix and a rocBLAS solution for the hc
+down GEMM, SP via ring gather, attention PA_BATCH 256, rocBLAS solutions for qkvz/out/wo, gdn grid order and
+square-sum move) leaves the 100 / 1k / 4k cells flat (125 W cell, mid-merge build: 92.58 decode mean, 1,133.0
+tok/s at 4k) and lifts the long-prompt path: one 16,384-row prompt chunk 13,438 → 10,814 ms, a 32k prompt
+1,175 → 1,446 tok/s (125/125 W).
 Throughput is always quoted with the power cap it was measured at; on these cards the two are not separable.
 
 **Supported models are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
@@ -100,6 +105,8 @@ The shipped row above was re-measured on 2026-12-12 with the released binary (`2
 stream gates exactly — `e4109927…` on GSM8K and `69bd3744…` on MMLU — so the scores are the same measurement
 rather than a second estimate of it. On 2026-12-24 the same 500 + 500 were run on the merged `main` (binary
 `89062b90…`) and reproduced both scores and both gates again: 398/500 `e4109927…`, 408/500 `69bd3744…`.
+The 2026-12-25 prefill merge moves bits once more (the gdn square-sum reorder); a 75 W gate read 398/500 GSM8K
+and 407/500 MMLU (stream md5s `9a3961…` / `3eee5c…`).
 
 The two MI-Scream rows differ only in the `ssp` reduction: the shipped build sums it exactly in double, so the
 value is the correctly-rounded one and does not move with block size or codegen, where the float warp-tree sum
