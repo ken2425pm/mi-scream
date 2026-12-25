@@ -4,8 +4,8 @@
 //   k_gdn_pf_conv: conv + silu for every row and channel at once; q and k L2-normed per row (into xc, rows of ch)
 //   k_gdn_pf_hist: the chunk's last three raw rows into the history the next window reads
 //   k_gdn_pf_rec:  the delta rule, each block (value head, GDN_QC columns) walking the rows in order with the state in
-//                  registers, rows staged GDN_PF_TT at a time; the outputs (into y32) and their square sums per block
-//   k_gdn_pf_norm: the gated RMS norm, in place in y32
+//                  registers, rows staged GDN_PF_TT at a time; the outputs go into y32
+//   k_gdn_pf_norm: the gated RMS norm, in place in y32, the row's square sum made here
 // ctl holds the chunk's groups of MAXT rows as (position, tag) pairs from ctl[2]: the history is read at the first
 // group's parity and written at the parity the window after the last group reads.
 namespace {
@@ -65,16 +65,14 @@ static_assert(GDN_PF_RP % 4 == 0, "rows per part in fours");
 
 __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __restrict__ xc, const float* __restrict__ ab,
                                                               const float* __restrict__ dt, const float* __restrict__ a,
-                                                              float* __restrict__ S, float* __restrict__ y32, float* __restrict__ sq,
+                                                              float* __restrict__ S, float* __restrict__ y32,
                                                               int nk, int nv, const int* __restrict__ vmap, int C) {
     const int lv = blockIdx.x / GDN_Q, qq = blockIdx.x % GDN_Q, kh = vmap[lv] & 255, tid = threadIdx.x;
     const int ch = (2 * nk + nv) * HS;
     __shared__ float xs[2][GDN_PF_TT][GDN_PF_RP][GDN_PF_PARTS];   // q, k: element i at [i % RP][i / RP]
     __shared__ float vs[GDN_PF_TT][GDN_QC];
-    __shared__ float os[GDN_PF_TT][GDN_QC];
     __shared__ float gates[GDN_PF_TT][2];
-    __shared__ float red[GDN_PF_THREADS / 32][GDN_PF_TT];
-    const int warp = tid >> 5, lane = tid & 31, cl = tid / GDN_PF_PARTS, part = tid % GDN_PF_PARTS, col = qq * GDN_QC + cl;
+    const int cl = tid / GDN_PF_PARTS, part = tid % GDN_PF_PARTS, col = qq * GDN_QC + cl;
     float* st = S + (size_t) lv * HS * HS + (size_t) part * GDN_PF_RP * HS + col;
     float s[GDN_PF_RP];
 #pragma unroll
@@ -130,22 +128,7 @@ __global__ void __launch_bounds__(GDN_PF_THREADS) k_gdn_pf_rec(const float* __re
             float at = (at0 + at1) + (at2 + at3);
 #pragma unroll
             for (int o = 1; o < GDN_PF_PARTS; o <<= 1) at += __shfl_xor_sync(0xffffffffu, at, o);
-            if (part == 0) os[t][cl] = at * scale;
-        }
-        __syncthreads();
-        // the outputs and this block's square sums per row (the part-0 lanes hold a column's output, as in k_gdn_core)
-        for (int t = 0; t < n; ++t) {
-            const float v = part == 0 ? os[t][cl] : 0.f;
-            if (part == 0) y32[(size_t) (t0 + t) * nv * HS + lv * HS + col] = v;
-            const float ss = wsum(v * v);
-            if (lane == 0) red[warp][t] = ss;
-        }
-        __syncthreads();
-        if (tid < n) {
-            float v = 0.f;
-#pragma unroll
-            for (int w = 0; w < GDN_PF_THREADS / 32; ++w) v += red[w][tid];
-            sq[((size_t) (t0 + tid) * nv + lv) * GDN_Q + qq] = v;
+            if (part == 0) y32[(size_t) (t0 + t) * nv * HS + lv * HS + col] = at * scale;
         }
     }
 #pragma unroll
@@ -430,9 +413,9 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
     for (int e = tid; e < HS * GCB; e += GCR_THREADS) sst[(size_t) (e / GCB) * HS + c0 + e % GCB] = ss[e];
 }
 
-// the gated RMS norm with the row's square sum made here (the sub-chunk path keeps no per-block sums)
-__global__ void __launch_bounds__(HS) k_gdn_pf_norm_own(const float* __restrict__ qkvz, const float* __restrict__ nw,
-                                                        float* __restrict__ y32, int nk, int nv, float eps) {
+// the gated RMS norm, the row's square sum made here (both the row path and the sub-chunk path)
+__global__ void __launch_bounds__(HS) k_gdn_pf_norm(const float* __restrict__ qkvz, const float* __restrict__ nw,
+                                                    float* __restrict__ y32, int nk, int nv, float eps) {
     const int lv = blockIdx.x, t = blockIdx.y, c = threadIdx.x;
     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
     float* y = y32 + (size_t) t * nv * HS + lv * HS + c;
@@ -449,22 +432,6 @@ __global__ void __launch_bounds__(HS) k_gdn_pf_norm_own(const float* __restrict_
     *y = v * rsqrtf(sq / (float) HS + eps) * nw[c] * z / (1.0f + __expf(-z));
 #else
     *y = v * rsqrtf(sq / (float) HS + eps) * nw[c] / (1.0f + __expf(-z));
-#endif
-}
-
-__global__ void __launch_bounds__(HS) k_gdn_pf_norm(const float* __restrict__ qkvz, const float* __restrict__ nw,
-                                                    const float* __restrict__ sq, float* __restrict__ y32, int nk, int nv,
-                                                    float eps) {
-    const int lv = blockIdx.x, t = blockIdx.y, c = threadIdx.x;
-    const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
-    const float* sqv = sq + ((size_t) t * nv + lv) * GDN_Q;
-    const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;
-    float* y = y32 + (size_t) t * nv * HS + lv * HS + c;
-    const float z = qkvz[(size_t) t * row_stride + ch + lv * HS + c];
-#if FNX_27B   // the 27B gates with silu(z), Flash-Next with sigmoid(z)
-    *y = *y * rsqrtf(ms + eps) * nw[c] * z / (1.0f + __expf(-z));
-#else
-    *y = *y * rsqrtf(ms + eps) * nw[c] / (1.0f + __expf(-z));
 #endif
 }
 

@@ -2177,6 +2177,7 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
                 float* S, const int* ctl, int ng, int nk, int nv, const int* vmap, int C, float eps, float* xc, float* sq, float* y32,
                 float* chw, void* st) {
     cudaStream_t s = (cudaStream_t) st;
+    (void) sq;   // the row path's per-block square sums are gone: k_gdn_pf_norm makes the row's sum itself
     const int ch = (2 * nk + nv) * HS;
     k_gdn_pf_conv<<<dim3(2 * nk + nv, C), HS, 0, s>>>(qkvz, hist, convw, ctl, xc, nk, nv);
     k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);
@@ -2203,7 +2204,7 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
             float *s0, *yr;
             if (cudaMalloc(&s0, ns * 4) != cudaSuccess || cudaMalloc(&yr, ny * 4) != cudaSuccess) ck_launch("gdn check: alloc");
             cudaMemcpyAsync(s0, S, ns * 4, cudaMemcpyDeviceToDevice, s);
-            k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, yr, sq, nk, nv, vmap, C);
+            k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, yr, nk, nv, vmap, C);
             y_ref.resize(ny), s_ref.resize(ns);
             cudaMemcpyAsync(y_ref.data(), yr, ny * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(s_ref.data(), S, ns * 4, cudaMemcpyDeviceToHost, s);
@@ -2226,10 +2227,10 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
             std::fprintf(stderr, "gdn check: C %d, outputs %.3g, end state %.3g (largest difference over largest value)\n", C,
                          rel(y_ref, y), rel(s_ref, sn));
         }
-        k_gdn_pf_norm_own<<<dim3(nv, C), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
+        k_gdn_pf_norm<<<dim3(nv, C), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
     } else {
-        k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
-        k_gdn_pf_norm<<<dim3(nv, C), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
+        k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, nk, nv, vmap, C);
+        k_gdn_pf_norm<<<dim3(nv, C), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
     }
     ck_launch("gdn_prompt");
 }
