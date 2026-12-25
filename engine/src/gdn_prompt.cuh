@@ -15,7 +15,7 @@ constexpr int GDN_PF_TT = 32;
 __global__ void __launch_bounds__(HS) k_gdn_pf_conv(const float* __restrict__ qkvz, const float* __restrict__ hist,
                                                     const float* __restrict__ convw, const int* __restrict__ ctl,
                                                     float* __restrict__ xc, int nk, int nv) {
-    const int t = blockIdx.x, h = blockIdx.y, i = threadIdx.x, c = h * HS + i;
+    const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x, c = h * HS + i;
     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
     const float* hin = hist + (size_t) (((const unsigned*) ctl)[3] & 1u) * 3 * ch;
     float win[4];
@@ -433,7 +433,7 @@ __global__ void __launch_bounds__(GCR_THREADS) k_gdn_ch_rec(const float* __restr
 // the gated RMS norm with the row's square sum made here (the sub-chunk path keeps no per-block sums)
 __global__ void __launch_bounds__(HS) k_gdn_pf_norm_own(const float* __restrict__ qkvz, const float* __restrict__ nw,
                                                         float* __restrict__ y32, int nk, int nv, float eps) {
-    const int t = blockIdx.x, lv = blockIdx.y, c = threadIdx.x;
+    const int lv = blockIdx.x, t = blockIdx.y, c = threadIdx.x;
     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
     float* y = y32 + (size_t) t * nv * HS + lv * HS + c;
     const float v = *y;
@@ -455,7 +455,7 @@ __global__ void __launch_bounds__(HS) k_gdn_pf_norm_own(const float* __restrict_
 __global__ void __launch_bounds__(HS) k_gdn_pf_norm(const float* __restrict__ qkvz, const float* __restrict__ nw,
                                                     const float* __restrict__ sq, float* __restrict__ y32, int nk, int nv,
                                                     float eps) {
-    const int t = blockIdx.x, lv = blockIdx.y, c = threadIdx.x;
+    const int lv = blockIdx.x, t = blockIdx.y, c = threadIdx.x;
     const int ch = (2 * nk + nv) * HS, row_stride = ch + nv * HS;
     const float* sqv = sq + ((size_t) t * nv + lv) * GDN_Q;
     const float ms = (sqv[0] + sqv[1] + sqv[2] + sqv[3]) / (float) HS;

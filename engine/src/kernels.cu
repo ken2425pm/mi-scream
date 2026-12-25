@@ -2178,7 +2178,7 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
                 float* chw, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const int ch = (2 * nk + nv) * HS;
-    k_gdn_pf_conv<<<dim3(C, 2 * nk + nv), HS, 0, s>>>(qkvz, hist, convw, ctl, xc, nk, nv);
+    k_gdn_pf_conv<<<dim3(2 * nk + nv, C), HS, 0, s>>>(qkvz, hist, convw, ctl, xc, nk, nv);
     k_gdn_pf_hist<<<(ch + 255) / 256, 256, 0, s>>>(qkvz, hist, ctl, ng, C, nk, nv);
     static const bool chunked = [] {
         const char* e = std::getenv("FNX_PF_GDN_CHUNK");
@@ -2226,10 +2226,10 @@ void gdn_prompt(const float* qkvz, const float* ab, float* hist, const float* co
             std::fprintf(stderr, "gdn check: C %d, outputs %.3g, end state %.3g (largest difference over largest value)\n", C,
                          rel(y_ref, y), rel(s_ref, sn));
         }
-        k_gdn_pf_norm_own<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
+        k_gdn_pf_norm_own<<<dim3(nv, C), HS, 0, s>>>(qkvz, nw, y32, nk, nv, eps);
     } else {
         k_gdn_pf_rec<<<nv * GDN_Q, GDN_PF_THREADS, 0, s>>>(xc, ab, dt, a, S, y32, sq, nk, nv, vmap, C);
-        k_gdn_pf_norm<<<dim3(C, nv), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
+        k_gdn_pf_norm<<<dim3(nv, C), HS, 0, s>>>(qkvz, nw, sq, y32, nk, nv, eps);
     }
     ck_launch("gdn_prompt");
 }
