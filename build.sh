@@ -21,6 +21,6 @@ export B
 echo $E/src/{moe_mma,p100_moe,engine,engine_common,dflash2,prefill,selftest}.cu $B/tu/*.cu $E/src/{gguf,model,store,elastic,session,batch}.cpp $E/tools/sfnx.cpp | tr ' ' '\n' | \
   xargs -P $JOBS -I{} sh -c 'n=$(basename {}); /opt/rocm/bin/hipcc $FLAGS {} -o $B/obj/$n.o > $B/logs/$n.log 2>&1 && echo "  OK   $n" || { echo "  FAIL $n (see $B/logs/$n.log)"; exit 255; }'
 /opt/rocm/llvm/bin/clang++ -std=c++17 -O3 -c $E/src/cpu_experts.cpp -o $B/obj/cpu_experts.cpp.o -I$B/strata-inc/include/strata/hip_compat -I$B/strata-inc/include -I$E/src/hip -I$E/src -I$E/tools -I$G/src -I$G/include -I/opt/rocm/include -D__HIP_PLATFORM_AMD__=1 -DFNX_NCARD=2 -DFNX_ARCH=60 -DFNX_27B=0 -DFNX_Q35=$Q35 -DFNX_HOSTRING=1 -DFNX_HIP=1 -DGGML_USE_HIP=1 -DFNX_DIR=\"$E\"
-/opt/rocm/bin/hipcc --offload-arch=gfx900 $B/obj/*.o -L/opt/rocm/lib -lhipblas -lamdhip64 -lpthread -ldl -o $B/mi-scream
+/opt/rocm/bin/hipcc --offload-arch=gfx900 $B/obj/*.o -L/opt/rocm/lib -lhipblas -lrocblas -lamdhip64 -lpthread -ldl -o $B/mi-scream
 echo "built: $B/mi-scream (FNX_Q35=$Q35)"
 sha256sum "$B/mi-scream"

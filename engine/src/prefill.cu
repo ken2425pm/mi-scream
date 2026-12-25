@@ -19,6 +19,7 @@
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
 #include "dflash2.hpp"
+#include <rocblas/rocblas.h>   // FNX_HC_DOWN_SOL: rocBLAS solution index for the hc down GEMM
 #if FNX_HIP
 #include "hip/rccl.h"
 #endif
@@ -225,6 +226,106 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep4(float* __restrict__ R
         for (int w = 0; w < HCB_THREADS / 32; ++w) s += shi[i0][w];
         inject_out[t * HC + i0] = s;
     }
+}
+// FNX_HC_VEC=1: k_hcb_prep4 with float4 loads/stores (same arithmetic per element; the block sum's order differs from prep4)
+__global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep4v(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
+                                                            const float* __restrict__ wn, float* __restrict__ rs, __half* __restrict__ xh,
+                                                            float eps, const uint16_t* __restrict__ w_inj, float* __restrict__ inject_out) {
+    constexpr int NV = N / 4, PER = NV / HCB_THREADS;   // 512 float4 per stream, 2 per thread
+    const int t = blockIdx.x, i0 = threadIdx.x;
+    __shared__ float sh[32];
+    __shared__ float shi[HC][HCB_THREADS / 32];
+    float acc[HC] = {};
+    float4 v[HC][PER];
+    float ss[HC];
+    float4* Rw = reinterpret_cast<float4*>(R + (size_t) t * D);
+    const float4* bw = reinterpret_cast<const float4*>(bo + (size_t) t * N);
+    const float4* wnw = reinterpret_cast<const float4*>(wn);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        ss[c] = 0.f;
+        const float g = bo ? 2.0f * pf_sigm(inj[t * HC + c] / (float) HC) : 0.f;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int iv = i0 + k * HCB_THREADS;
+            float4 r = Rw[c * NV + iv];
+            if (bo) {
+                const float4 b = bw[iv];
+                r.x = fmaf(b.x, g, r.x); r.y = fmaf(b.y, g, r.y); r.z = fmaf(b.z, g, r.z); r.w = fmaf(b.w, g, r.w);
+                Rw[c * NV + iv] = r;
+            }
+            v[c][k] = r;
+            ss[c] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float r_s = rsqrtf(pf_block_sum(ss[c], sh) / (float) N + eps);
+        if (i0 == 0) rs[t * HC + c] = r_s;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int iv = i0 + k * HCB_THREADS, i = 4 * iv;
+            const float4 w = wnw[c * NV + iv], r = v[c][k];
+            const float xn0 = r.x * w.x * r_s, xn1 = r.y * w.y * r_s, xn2 = r.z * w.z * r_s, xn3 = r.w * w.w * r_s;
+            __half2* h2 = reinterpret_cast<__half2*>(xh + (size_t) t * D + c * N + i);
+            h2[0] = __floats2half2_rn(xn0, xn1);
+            h2[1] = __floats2half2_rn(xn2, xn3);
+            if (w_inj)
+#pragma unroll
+                for (int r2 = 0; r2 < HC; ++r2) {
+                    const uint2 u = *reinterpret_cast<const uint2*>(w_inj + (size_t) r2 * D + c * N + i);
+                    acc[r2] = fmaf(__uint_as_float((u.x & 0xffffu) << 16), xn0, acc[r2]);
+                    acc[r2] = fmaf(__uint_as_float((u.x >> 16) << 16), xn1, acc[r2]);
+                    acc[r2] = fmaf(__uint_as_float((u.y & 0xffffu) << 16), xn2, acc[r2]);
+                    acc[r2] = fmaf(__uint_as_float((u.y >> 16) << 16), xn3, acc[r2]);
+                }
+        }
+    }
+    if (!w_inj) return;
+    const int lane = i0 & 31, warp = i0 >> 5;
+#pragma unroll
+    for (int r = 0; r < HC; ++r) {
+        const float s = pf_wsum(acc[r]);
+        if (lane == 0) shi[r][warp] = s;
+    }
+    __syncthreads();
+    if (i0 < HC) {
+        float s = 0.f;
+#pragma unroll
+        for (int w = 0; w < HCB_THREADS / 32; ++w) s += shi[i0][w];
+        inject_out[t * HC + i0] = s;
+    }
+}
+// FNX_HC_VEC=1: k_hcb_mix_h with float4 / half4 (HCM_THREADS = N / 4, one float4 per thread)
+__global__ void __launch_bounds__(N / 4) k_hcb_mix_hv(const float* __restrict__ R, const float* __restrict__ wn,
+                                                           const float* __restrict__ rs, const __half* __restrict__ up,
+                                                           float* __restrict__ mixed, __half* __restrict__ mixh) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float4* Rt = reinterpret_cast<const float4*>(R + (size_t) t * D);
+    const float4* wnv = reinterpret_cast<const float4*>(wn);
+    const __half2* upv = reinterpret_cast<const __half2*>(up + (size_t) t * D);
+    float r_s[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) r_s[c] = rs[t * HC + c];
+    float4 g[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float4 rv = Rt[c * (N / 4) + tid], wv = wnv[c * (N / 4) + tid];
+        const float2 f0 = __half22float2(upv[(c * N + 4 * tid) / 2]), f1 = __half22float2(upv[(c * N + 4 * tid) / 2 + 1]);
+        g[c].x = pf_sigm(f0.x) * (rv.x * wv.x * r_s[c]);
+        g[c].y = pf_sigm(f0.y) * (rv.y * wv.y * r_s[c]);
+        g[c].z = pf_sigm(f1.x) * (rv.z * wv.z * r_s[c]);
+        g[c].w = pf_sigm(f1.y) * (rv.w * wv.w * r_s[c]);
+    }
+    float4 m;
+    m.x = (g[0].x + g[1].x + g[2].x + g[3].x) / (float) HC;
+    m.y = (g[0].y + g[1].y + g[2].y + g[3].y) / (float) HC;
+    m.z = (g[0].z + g[1].z + g[2].z + g[3].z) / (float) HC;
+    m.w = (g[0].w + g[1].w + g[2].w + g[3].w) / (float) HC;
+    reinterpret_cast<float4*>(mixed + (size_t) t * N)[tid] = m;
+    __half2* mh = reinterpret_cast<__half2*>(mixh + (size_t) t * N + 4 * tid);
+    mh[0] = __floats2half2_rn(m.x, m.y);
+    mh[1] = __floats2half2_rn(m.z, m.w);
 }
 // lo = silu(down / HC) as f16
 __global__ void k_hcb_lo(const float* __restrict__ down, int n, __half* __restrict__ lo) {
@@ -682,9 +783,32 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     const cublasGemmAlgo_t a_down = sp_c ? sp_algo(true, sp_c) : CUBLAS_GEMM_DEFAULT_TENSOR_OP,
                            a_up = sp_c ? sp_algo(false, sp_c) : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
     static const bool prep4 = env_flag("FNX_PF_PREP");   // prep_patch.py
-    if (prep4) k_hcb_prep4<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
+    static const bool hc_vec = env_flag("FNX_HC_VEC");   // float4 prep4 / half4 mix_h
+    if (prep4) {
+        if (hc_vec) k_hcb_prep4v<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
+        else k_hcb_prep4<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
+    }
     else k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
+    // FNX_HC_DOWN_SOL: the down GEMM [LR x C] = W^T . X through rocBLAS with a solution enumerated for the shape
+    // (hc_down_solutions.cpp: n=4096 -> -603981728, n=2048 -> -603981727); off: pf_gemm as before
+    static const bool hc_dsol = env_flag("FNX_HC_DOWN_SOL");
+    const int hc_sol = C == 4096 ? -603981728 : C == 2048 ? -603981727 : 0;
+    if (hc_dsol && p.f16acc && hc_sol) {
+        static rocblas_handle rbh[2] = {nullptr, nullptr};
+        int dv = 0; cudaGetDevice(&dv); dv &= 1;
+        if (!rbh[dv]) rocblas_create_handle(&rbh[dv]);
+        rocblas_set_stream(rbh[dv], s);
+        const __half one16 = __float2half(1.0f), zero16 = __float2half(0.0f);
+        __half* tmp = reinterpret_cast<__half*>(p.up32);   // up32 is free outside the hc read
+        const rocblas_status rst = rocblas_gemm_ex(rbh[dv], rocblas_operation_transpose, rocblas_operation_none,
+            LR, C, D, &one16, p.wh, rocblas_datatype_f16_r, D, p.xh, rocblas_datatype_f16_r, D, &zero16,
+            tmp, rocblas_datatype_f16_r, LR, tmp, rocblas_datatype_f16_r, LR, rocblas_datatype_f16_r,
+            rocblas_gemm_algo_solution_index, hc_sol, 0);
+        if (rst != rocblas_status_success) throw std::runtime_error("hc down gemm (rocblas solution) failed: " + std::to_string((int) rst));
+        if (pf_conv() & 1) k_f16_f32_v<<<grid_for((size_t) LR * C), 256, 0, s>>>(tmp, C, LR, p.lo32, LR);
+        else k_f16_f32<<<grid_for((size_t) LR * C), 256, 0, s>>>(tmp, C, LR, p.lo32, LR);
+    } else
     pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s, a_down);
     k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
     k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
@@ -705,7 +829,10 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
                          CUDA_R_32F, D, CUBLAS_COMPUTE_32F, a_up), "gemm (hc up)");
     }
-    if (up_h) k_hcb_mix_h<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, reinterpret_cast<const __half*>(p.up32), mixed, p.xh);
+    if (up_h) {
+        if (hc_vec) k_hcb_mix_hv<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, reinterpret_cast<const __half*>(p.up32), mixed, p.xh);
+        else k_hcb_mix_h<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, reinterpret_cast<const __half*>(p.up32), mixed, p.xh);
+    }
     else k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, p.xh, nullptr, nullptr);   // prep made the inject rows
     // FNX_PF_HC_CHECK=1 (debugging): the inject rows the way k_hcb_mixinj made them, against prep's
     static const bool check = std::getenv("FNX_PF_HC_CHECK") != nullptr;
