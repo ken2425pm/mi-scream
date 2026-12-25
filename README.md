@@ -12,6 +12,7 @@ across two cards, the experts resident in HBM, the cards' sums meeting in pinned
 | -------------------------------------- | --------------- | ----- | ---------------------------------------------------------- |
 | Qwen4-35B-A3B, UD-Q4_K_XL — decode     | **92.4 tok/s**  | 125 W | +17 % over the exact-`ssp` build it replaces; G7 protocol, 15 requests, mean of the three prompt medians (re-measured 2026-12-24: 92.41) |
 | Qwen4-35B-A3B, UD-Q4_K_XL — 4k prefill | **1,132 tok/s** | 125 W | median of 3 reps (1,093–1,161), re-measured 2026-12-24     |
+| Qwen4-35B-A3B, UD-Q4_K_XL — 32k prompt | **1,433 tok/s** | 125 W | median of 3 reps (1,425–1,461), `tools/bench/prefill_long.py`: NIAH prompt, 32,837 tok; 1,136 before the 2026-12-25 prefill merge |
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
 
@@ -25,7 +26,8 @@ The 2026-12-25 prefill merge (six prompt-path changes: vectorised hc prep/mix an
 down GEMM, SP via ring gather, attention PA_BATCH 256, rocBLAS solutions for qkvz/out/wo, gdn grid order and
 square-sum move) leaves the 100 / 1k / 4k cells flat (125 W cell, mid-merge build: 92.58 decode mean, 1,133.0
 tok/s at 4k) and lifts the long-prompt path: one 16,384-row prompt chunk 13,438 → 10,814 ms, a 32k prompt
-1,175 → 1,446 tok/s (125/125 W).
+1,136 → 1,433 tok/s (medians of 3 reps, `tools/bench/prefill_long.py`, 125/125 W; the new bench env alone takes
+the old binary to 1,262).
 Throughput is always quoted with the power cap it was measured at; on these cards the two are not separable.
 
 **Supported models are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
@@ -127,6 +129,7 @@ stdin protocol:
 |---|---|---|
 | `smoke.sh --exe <bin>` | one load, one greedy answer; `--hc-bench <path>` adds the `k_hc` checksums at T=1..3 | ~2 min |
 | `perf.sh --exe <bin>` | G7 generation (15 requests, temp 0.8 seed 1, 128 tokens) and prefill at 100 / 1k / 4k | ~5 min |
+| `prefill_long.py --exe <bin>` | the 32k prompt cell: the NIAH prompt (needle 50 %, 32,837 tok), 3 reps, median | ~4 min |
 | `accuracy.sh --exe <bin> --sets gsm8k,mmlu` | the 500-item sets, scored against the dataset key | ~65 min |
 | `trace.sh --exe <bin>` | kernel time by family through `rocprofv3` (`--window-ms` restricts to the last N ms of dispatch, `--from-db` re-aggregates a finished trace); writes a `report.html` — see [`docs/gfx900-profiling.md`](docs/gfx900-profiling.md) | one load |
 | `niah.py --exe <bin> --lengths 131072,262144,524288 --depths 0,20,50,80,100 [--hop 1\|3]` | needle-in-a-haystack retrieval at depth, scored on the returned token ids — see [`docs/NIAH-LONG-CONTEXT.md`](docs/NIAH-LONG-CONTEXT.md) | one load per length |

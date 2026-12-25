@@ -1,6 +1,6 @@
 {
   "_note": "Reference values for the bench scripts. The identity hashes (stream md5s, the hc_bench mixed checksum) are NOT here: they live in the scripts as constants, because a change to them must be a visible code diff. These are performance and accuracy readings — the best current ones — and they legitimately move as the engine improves. Every entry carries the switches it was measured under as well as the cap: a cap alone does not identify a measurement, and a reading taken with FNX_ROWS_W unset is the slow expert-row path, 43.9 % below the same binary with it set.",
-  "_updated": "2026-12-12",
+  "_updated": "2026-12-25",
   "generation": {
     "per_prompt_mean_tok_s": 92.54,
     "cap_w": 125,
@@ -14,6 +14,12 @@
     "1000": 1092.3,
     "4000": 1142.7,
     "note": "same cell, one request per length, 3 reps, medians, 125 W; 2026-12-12 re-measurement 193.7 / 1083.3 / 1134.7"
+  },
+  "prefill_long": {
+    "cap_w": 125,
+    "switches": "ENGINE_ENV default (FNX_PF_GATHER=ring FNX_HC_VEC=1 FNX_HC_DOWN_SOL=1 FNX_PF_SOL=3)",
+    "32768": 1433.4,
+    "note": "32,837-token NIAH prompt (one needle at 50%), 3 reps, medians, 125 W, tools/bench/prefill_long.py, main a2a8ea0 (77114565). Paired in the same session: old build 89062b90 with the old bench env 1135.8, with the new env 1261.6. 2026-12-24 depth-probe single runs: 1175 (89062b90) -> 1446 (a2a8ea0)."
   },
   "accuracy": {
     "gsm8k": {"score": 398, "n": 500, "cap_w": 125, "note": "arm-B build, INT8 KV, 125 W"},
