@@ -16,7 +16,7 @@ static_assert((PA_G == 12 || PA_G == 8) && HD == 256 && KV8_GROUP == 32,
               "laid out for 12 (Flash-Next) or 8 (Qwen4-35B) query heads a KV head, 256 dimensions, a scale per 32");
 // floats per (row, KV head, chunk): e [G][CHUNK], the cells' K/V row and scale offsets (int64 each), m [G], l [G]
 constexpr int PA_BLK = PA_G * PA_CHUNK + 4 * PA_CHUNK + 2 * PA_G;
-constexpr int PA_BATCH = 128;   // rows a launch pair; the scratch holds their blocks
+constexpr int PA_BATCH = 256;   // rows a launch pair; the scratch holds their blocks (256 -> value grid 512 blocks = 8/SM)
 
 __device__ __forceinline__ float pa_warp_sum(float v) {
     v += __shfl_xor_sync(0xffffffffu, v, 16); v += __shfl_xor_sync(0xffffffffu, v, 8);
