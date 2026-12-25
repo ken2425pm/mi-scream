@@ -613,7 +613,7 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
     a.ldx_u = A.n_in / 8;
     a.N = A.n_out;
     a.K = A.n_in;
-    if (mode == 6) mode = A.n_in <= 640 ? 5 : 4;   // jobv6: down (K 320 a card) on mode 5's tiles, gate|up on mode 4
+    if (mode == 6) mode = 5;   // jobv6: both down and gate|up on mode 5's 64-row tiles (measured 2026-12-25: Q4_K gate|up 11.05 -> 9.74 ms/call, bit-identical)
     if (mode == 7) mode = A.n_in <= 640 ? 5 : 7;   // jobv7: down as 6, gate|up on k_job_v7 (IQ2_S on mode 4)
     a.fit = mode >= 3;   // jobv4: mode 4 is 3 with its loads ahead; jobv5: mode 5 its own kernel
 #define P100_JOB(TY) (mode > 0 ? jobv_launch<TY>(a, njobs_cap, mode, s) : job_launch<TY>(a, njobs_cap, s))
