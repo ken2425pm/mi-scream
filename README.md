@@ -6,7 +6,7 @@ A HIP port of [Scream-P100](https://github.com/Megla123/Scream-P100)'s two-card 
 across two cards, the experts resident in HBM, the cards' sums meeting in pinned host memory. It runs
 **Qwen4-35B-A3B** and **Qwen3.8 Flash-Next 177B** on 2017-era AMD server cards.
 
-![MI-Scream on 2x MI-25: Qwen4-35B-A3B decode 92.5 tok/s @ 125 W, 4K prefill 1,162 tok/s @ 125 W (card art, the 2026-12-12 figures)](hip-gfx900/mi25-scream-results.png)
+![MI-Scream on 2x MI-25 16 GB: Qwen4-35B-A3B decode 92.4 tok/s, 32K prefill 1,447 tok/s, 125 W measured power cap (card art, the 2026-12-26 standard cells)](hip-gfx900/mi25-scream-results.png)
 
 | Model, 2x MI-25 16 GB                  | Measured        | Power | Note                                                       |
 | -------------------------------------- | --------------- | ----- | ---------------------------------------------------------- |
