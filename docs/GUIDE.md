@@ -77,7 +77,8 @@ the yardstick are in the [README](../README.md#correctness).
 prefill read **1,447.5 tok/s** (1,429.6–1,449.4, n=3) — NIAH cold prompts, 1 warm-up + 3 counted reps, one engine
 load; decode at 512K depth **85.3 tok/s** greedy128 (acc 67.4 %, 3.46 tok/round) and **58.4 tok/s** sampled128
 (acc 61.4 %, 1.73 tok/round) from the depth-probe rung 524,288; the 512K read is **1,026.8 tok/s** (1,004.9–1,028.8,
-n=3). The 512K configuration does not change the 16k/32k reads (−0.2 % against the `L + 2304` ladder rungs). Table,
+n=3). The 512K-configured reads sit −0.2 % from the `L + 2304` ladder rungs (same binary and cap, different
+session — a comparison, not a paired A/B). Table,
 state, exact commands and the Scream-P100 cross-machine reference: [`PREFILL-MEASUREMENT.md`](PREFILL-MEASUREMENT.md)
 § *The standard cells*.
 
