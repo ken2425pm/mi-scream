@@ -15,10 +15,8 @@ constexpr int QSA_ROWS = QSA_HEADS * QSA_DIM + QSA_DIM;   // the projection's ro
 
 constexpr int QSA_MAXSEL = QSA_TOP * QSA_POOL + QSA_POOL - 1;
 
-// FNX_PF_SEL_SPLIT's ownership test (upstream eebf3e8): card < 0 selects for every card, as global block numbers (the cells
-// j * QSA_POOL + m of each selected block j in index order, then the tail's); card >= 0: this card's blocks as local numbers, as
-// before. FNX_PF_SEL_SPLIT itself is not ported here (no k_sel_split, k_sel_recv or mailbox), so card is never below 0; the form
-// is kept so that the selection code reads the same as upstream's
+// FNX_PF_SEL_SPLIT: card < 0 selects for every card, as global block numbers (the cells j * QSA_POOL + m of each selected block j in
+// index order, then the tail's); k_sel_split splits such a row between the cards. card >= 0: this card's blocks as local numbers, as before
 __device__ __forceinline__ bool sel_own(int j, int card) { return card < 0 || kv_card(j) == card; }
 __device__ __forceinline__ int sel_blk(int j, int card) { return card < 0 ? j : kv_local_block(j); }
 
@@ -1017,6 +1015,96 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, CM ? 1 : 2) k_idx_select_c(co
         const int jt = p / QSA_POOL;   // the tail's block (incomplete)
         if (sel_own(jt, card))
             for (int m = 0; m < n_tail; ++m) row[nn++] = sel_blk(jt, card) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        n_cells[t] = nn;
+    }
+}
+
+// FNX_PF_SEL_SPLIT (a prompt group's rows halved between the two cards): a mailbox row is one header word (tag << 32 | the count, ~0u for a
+// dense row) and then the other card's selected blocks, as its local block numbers, in index order
+constexpr int QSA_MBW = 1 + QSA_TOP / 2;   // u64 words a mailbox row
+// a row selected for every card (card < 0 above): this card's blocks into its cells (as the single-card selection writes them), the
+// other card's into the other card's mailbox row, then its header
+__global__ void __launch_bounds__(QSA_TOP) k_sel_split(const int* __restrict__ full, const int* __restrict__ nfull, const int* pos0p, int card,
+                                                     int* __restrict__ cells, int* __restrict__ n_cells, unsigned long long* mb, unsigned tag) {
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int p = *pos0p + t, n_tail = (p + 1) % QSA_POOL, nf = nfull[t];
+    unsigned long long* mrow = mb + (size_t) t * QSA_MBW;
+    if (nf < 0) {   // dense (no selection): the same on both cards
+        if (tid == 0) {
+            n_cells[t] = -1;
+            __threadfence_system();
+            *(volatile unsigned long long*) mrow = ((unsigned long long) tag << 32) | 0xffffffffull;
+        }
+        return;
+    }
+    const int* in = full + (size_t) t * QSA_MAXSEL;
+    int* out = cells + (size_t) t * QSA_MAXSEL;
+    int* mblk = reinterpret_cast<int*>(mrow + 1);
+    const int nb = (nf - n_tail) / QSA_POOL;
+    const int j = tid < nb ? in[tid * QSA_POOL] / QSA_POOL : 0;
+    const bool own = tid < nb && kv_card(j) == card, oth = tid < nb && !own;
+    __shared__ int wo[QSA_TOP / 32], wt[QSA_TOP / 32];
+    const unsigned FULL = 0xffffffffu, bo = __ballot_sync(FULL, own), bt = __ballot_sync(FULL, oth);
+    if (lane == 0) wo[warp] = __popc(bo), wt[warp] = __popc(bt);
+    __syncthreads();
+    int po = __popc(bo & ((1u << lane) - 1u)), pt = __popc(bt & ((1u << lane) - 1u)), to = 0, tt = 0;
+    for (int w = 0; w < QSA_TOP / 32; ++w) {
+        if (w < warp) po += wo[w], pt += wt[w];
+        to += wo[w];
+        tt += wt[w];
+    }
+    if (own)
+#pragma unroll
+        for (int m = 0; m < QSA_POOL; ++m) out[po * QSA_POOL + m] = kv_local_block(j) * QSA_POOL + m;
+    if (oth) mblk[pt] = kv_local_block(j);
+    __syncthreads();
+    if (tid == 0) {
+        int nn = to * QSA_POOL;
+        const int jt = p / QSA_POOL;
+        if (kv_card(jt) == card)
+            for (int m = 0; m < n_tail; ++m) out[nn++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
+        n_cells[t] = nn;
+        __threadfence_system();   // after the barrier: the block's mailbox writes before the header
+        *(volatile unsigned long long*) mrow = ((unsigned long long) tag << 32) | (unsigned) tt;
+    }
+}
+// the rows the other card selected: wait for each row's header in this card's mailbox, then its blocks into this card's cells, and the
+// tail's cells if the tail's block is this card's
+__global__ void __launch_bounds__(256) k_sel_recv(const unsigned long long* mb, const int* pos0p, int card, int* __restrict__ cells,
+                                                 int* __restrict__ n_cells, unsigned tag, unsigned* err) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const int p = *pos0p + t, n_tail = (p + 1) % QSA_POOL;
+    const unsigned long long* mrow = mb + (size_t) t * QSA_MBW;
+    __shared__ int sn;
+    if (tid == 0) {
+        const long long t0 = clock64();
+        unsigned long long w;
+        for (;;) {
+            w = *(const volatile unsigned long long*) mrow;
+            if ((unsigned) (w >> 32) == tag) break;
+            if (clock64() - t0 > 4000000000LL) { atomicOr(err, 1u); break; }
+        }
+        __threadfence_system();
+        sn = (int) (unsigned) w;
+    }
+    __syncthreads();
+    const int n = sn;
+    if (n < 0) {
+        if (tid == 0) n_cells[t] = -1;
+        return;
+    }
+    const volatile int* mblk = reinterpret_cast<const volatile int*>(mrow + 1);
+    int* out = cells + (size_t) t * QSA_MAXSEL;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const int b = mblk[i];
+#pragma unroll
+        for (int m = 0; m < QSA_POOL; ++m) out[i * QSA_POOL + m] = b * QSA_POOL + m;
+    }
+    if (tid == 0) {
+        int nn = n * QSA_POOL;
+        const int jt = p / QSA_POOL;
+        if (kv_card(jt) == card)
+            for (int m = 0; m < n_tail; ++m) out[nn++] = kv_local_block(jt) * QSA_POOL + (p - n_tail + 1 + m) % QSA_POOL;
         n_cells[t] = nn;
     }
 }
