@@ -53,6 +53,29 @@
     },
     "note": "Cold-prompt NIAH cell (tools/bench/prefill_long.py), protocol docs/PREFILL-MEASUREMENT.md. These entries are the 2026-12-26 ladder on main 6d99346 (warmup=1, n=3, one engine load per rung, max-context L+2304); the 2026-12-25 cells (binary 77114565, warmup=0) read 4k 1,258.2 and 32k 1,433.4 and are superseded here — --warmup 0 reproduces them."
   },
+  "standard": {
+    "set": "Ken 2026-12-26: 125 W per card, 512K context depth, 16K prefill read, 32K prefill read",
+    "cap_w": 125,
+    "max_context": 526592,
+    "max_context_note": "512K + 2304 (524288 + 1024 + 1280); INT8 KV, ENGINE_ENV default, caps read at start 125/125 W",
+    "measured": "2026-12-26",
+    "git_head": "99ab7bf",
+    "exe_sha256": "c7cff28692b67b7842dde46f0504caae9d2da92a7b447ee8dcea4c5f935df412",
+    "units": "gpu-std-final.service lease 1e63d0c3 (16K/32K prefill read, one engine load); gpu-std-clean.service lease b4a7fc1f (depth-probe rung 524288)",
+    "cells": {
+      "prefill_read_16k": {"tok_s": 1461.8, "range": [1452.4, 1466.6], "n": 3, "warmup": 1, "prompt": "niah", "prompt_tokens": 16457, "sclk_mhz": [1141.0, 1093.0], "power_w": [127.0, 127.0], "receipt": "results/prefill-long/miscream__UD-Q4_K_XL__INT8__125W/20261226T155756Z"},
+      "prefill_read_32k": {"tok_s": 1447.5, "range": [1429.6, 1449.4], "n": 3, "warmup": 1, "prompt": "niah", "prompt_tokens": 32837, "sclk_mhz": [1128.0, 1090.5], "power_w": [128.0, 127.0], "receipt": "results/prefill-long/miscream__UD-Q4_K_XL__INT8__125W/20261226T155756Z"},
+      "decode_512k": {"prompt_tokens": 524354, "max_context": 526592, "long_greedy128_tok_s": 85.3, "long_greedy128_accept_pct": 67.4, "long_greedy128_tokens_per_round": 3.46, "long_greedy128_rounds": 37, "long_sampled128_tok_s": 58.4, "long_sampled128_accept_pct": 61.4, "long_sampled128_tokens_per_round": 1.73, "long_sampled128_rounds": 74, "long_sampled128b_tok_s": 64.7, "long_greedy16_tok_s": 51.2, "first_read_prefill_tok_s": 1067.5, "sclk_mhz_median_2s_sampler": [1123.0, 1090.0], "power_w_median_2s_sampler": [127.0, 127.0], "receipt": "/media/ken/data/scratch/mi-scream-prefill/std-20261226-clean/runs/std-524k-clean/summary.jsonl; /media/ken/data/scratch/mi-scream-prefill/std-20261226-clean/hwmon.tsv"},
+      "prefill_read_512k_optional": {"tok_s": 1026.8, "range": [1004.9, 1028.8], "n": 3, "prompt": "niah", "prompt_tokens": 524361, "receipt": "results/prefill-long/miscream__UD-Q4_K_XL__INT8__125W/20261226T085815Z", "note": "ladder rung 524288, same max-context 526592 config; the depth probe's first read in its load read 1067.5, in line with that rung's warm-up read (1073.2)"}
+    },
+    "p100_reference": {
+      "source": "Megla123/Scream-P100 README.md at 5800bb7 (2026-12-23), 2x Tesla P100 16 GB, 125 W a card, Qwen4-35B-A3B UD-Q4_K_XL",
+      "q4e": "153.0 writing, 2067 reading a 36k prompt; at 529k tokens reading 1415 / writing 113.8",
+      "strata_split_2": "151.5 writing, 1718 reading a 36k prompt; at 529k tokens reading 1200 / writing 95.4",
+      "note": "cross-machine, not paired: P100 cells are a 36k prompt read and a continued read at depth in one conversation, not these cold-prompt cells"
+    },
+    "note": "Every cell at --max-context 526592 (= 512K + 2304). At this config the K/V pool owns 1157 pages (222144 positions), up to 4611 (885312); the 16K and 32K reads grew the pool 0 times and lent 0 expert slots, VRAM peak 16349-16350 MiB, and differ from the L+2304 ladder rungs by -0.2 % both (16k 1464.8 -> 1461.8, 32k 1449.9 -> 1447.5). A first pass (gpu-std-cells.service lease 67d91347) had a 100 W cap window 08:30:02-08:31:00 MST from a thermal-control ladder_top_w request that touched the 32K rep 2 and the depth rung's start cap read; both were re-measured clean (leases 1e63d0c3, b4a7fc1f). Docs: docs/PREFILL-MEASUREMENT.md 'The standard cells'."
+  },
   "accuracy": {
     "gsm8k": {"score": 398, "n": 500, "cap_w": 125, "note": "arm-B build, INT8 KV, 125 W"},
     "mmlu": {"score": 408, "n": 500, "cap_w": 125, "note": "arm-B build, INT8 KV, 125 W"}

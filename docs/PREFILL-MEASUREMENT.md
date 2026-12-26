@@ -25,6 +25,55 @@ A prefill number is only a measurement if this sentence can be completed from it
   2026-12-26 ladder did). Points from different sessions or builds (the 2026-12-25 4k and 32k cells) are a pair, not
   a ladder.
 
+## The standard cells (125 W, 512K depth)
+
+The cell set a MI-Scream number is quoted in beside a Scream-P100 one, fixed by Ken on 2026-12-26:
+**125 W per card, 512K context depth, 16K prefill read, 32K prefill read.**
+
+- **512K context depth** means every cell runs at `--max-context 526592` (524,288 + 1,024 + 1,280 = 512K + the
+  2,304 reserve the ladder uses), INT8 KV, `ENGINE_ENV` default, `power1_cap` read at start = 125/125 W. The
+  16K and 32K reads are **cold prompts of their length at that configuration** — not continued prefill at depth.
+- Measured 2026-12-26 on main `99ab7bf`, binary `c7cff286…` (built from `6d99346`; `engine/` and `build.sh`
+  are identical between the two commits).
+
+| cell | value (median, range, n) | state / receipt |
+|---|---|---|
+| 16K prefill read | **1,461.8 tok/s** (1,452.4–1,466.6, n=3; 1 warm-up 1,202.9 discarded) | 16,457-tok NIAH cold prompt; sclk 1,141 / 1,093 MHz; power 127 / 127 W; `results/prefill-long/miscream__UD-Q4_K_XL__INT8__125W/20261226T155756Z` |
+| 32K prefill read | **1,447.5 tok/s** (1,429.6–1,449.4, n=3; warm-up 1,456.2) | 32,837-tok prompt; sclk 1,128 / 1,090.5 MHz; power 128 / 127 W; same receipt |
+| decode at 512K depth | **long_greedy128 85.3 tok/s** (acc 67.4 %, 3.46 tok/round, 37 rounds) · **long_sampled128 58.4 tok/s** (acc 61.4 %, 1.73 tok/round, 74 rounds) | depth-probe rung 524,288 (cold prompt 524,354 tok, `--max-context` 526,592); sclk medians 1,123 / 1,090 MHz and power 127 / 127 W over the read (2 s hwmon sampler); `std-20261226-clean/runs/std-524k-clean/summary.jsonl` |
+| 512K prefill read (optional) | **1,026.8 tok/s** (1,004.9–1,028.8, n=3) | ladder rung 524,288 (524,361 tok), same `--max-context 526592` config: `20261226T085815Z`; the depth rung's first read in its load hit 1,067.5, in line with that rung's warm-up read (1,073.2) |
+
+Exact commands (both under `gpu-lease`, in a detached `systemd-run --user --collect -p MemoryMax=140G` unit):
+
+```sh
+# 16K and 32K prefill reads — one engine load, both rungs, at the 512K-configured max-context
+python3 tools/bench/prefill_long.py --exe <abs binary> \
+    --lengths 16384,32768 --max-context 526592 --warmup 1 --reps 3 --yes
+# decode at 512K depth — depth_probe sizes max-context = rung + 2,048 + 256 = 526,592
+python3 /media/ken/data/scratch/mi-scream-depth-20261223/depth_probe.py \
+    --tag std-524k --legacy-question --lengths 524288 --exe <abs binary> --outdir <dir>
+```
+
+What the 512K configuration does to the two reads: the K/V pool's own pages are sized for the configured
+context — 1,157 pages (222,144 positions), up to 4,611 (885,312) — against 177 pages at the 16k rung's
+`L + 2304` load and 329 at 32k, so the VRAM peak is 16,349–16,350 MiB (7.9 MiB idle before/after) instead of
+15,355 / 15,474. For a 16k or 32k prompt the pool does not grow and lends **no** expert slots, and the reads
+differ from the `L + 2304` ladder rungs by −0.2 % both (16k 1,464.8 → 1,461.8; 32k 1,449.9 → 1,447.5): no
+material difference — both stay labelled (ladder rung = `L + 2304`; standard = 512K-configured).
+
+Decode varies with draft acceptance and tokens per round, so quote `accept_pct` and `tokens_per_window`
+beside it (both are in the probe's `summary.jsonl` rows). `long_greedy16` runs only 10 rounds and read 51.2
+in the clean pass (58.2 in the earlier aborted pass, 85.0 pre-merge); it is not a standard cell.
+`long_sampled128b` (the repeat) read 64.7 tok/s (acc 62.0 %, 1.94 tok/round, 66 rounds) and `short_sampled128`
+(the 8-token control) 95.3 tok/s. Pre-merge reference (89062b90, 2026-12-23): sampled 58.0 / greedy16 85.0 /
+greedy128 75.7 / sampled repeat 66.7 — cross-session, not paired, and the generated tokens differ.
+
+Scream-P100's published Qwen4-35B-A3B figures, quoted for the cross-machine reference only (Scream-P100
+`README.md` at `5800bb7`, 2026-12-23, 2× Tesla P100 16 GB, 125 W a card, UD-Q4_K_XL): q4e 153.0 tok/s writing /
+2,067 reading a 36k prompt, and at 529k tokens 1,415 reading / 113.8 writing; strata-split-2 151.5 / 1,718, and
+at 529k 1,200 / 95.4. **Not paired**: their read cells are a 36k prompt and a continued read at depth in one
+conversation, on a different machine, not these cold-prompt cells.
+
 ## 1. What the quantity is
 
 Prompt-processing throughput = `prompt_tokens × 1000 / prompt_ms`, both read from the engine's

@@ -72,6 +72,15 @@ prefill number — prompt family, cell, n, range, caps, sclk, binary sha256 and 
 57.7 tok/s @ 125 W. The engine's answers diverge from llama.cpp by about a quantization step; the accuracy and
 the yardstick are in the [README](../README.md#correctness).
 
+**Standard cells (125 W per card, 512K context depth, `--max-context 526592`)**, main `99ab7bf` / binary
+`c7cff286…`, INT8 KV, caps read 125/125 W: 16K prefill read **1,461.8 tok/s** (1,452.4–1,466.6, n=3) and 32K
+prefill read **1,447.5 tok/s** (1,429.6–1,449.4, n=3) — NIAH cold prompts, 1 warm-up + 3 counted reps, one engine
+load; decode at 512K depth **85.3 tok/s** greedy128 (acc 67.4 %, 3.46 tok/round) and **58.4 tok/s** sampled128
+(acc 61.4 %, 1.73 tok/round) from the depth-probe rung 524,288; the 512K read is **1,026.8 tok/s** (1,004.9–1,028.8,
+n=3). The 512K configuration does not change the 16k/32k reads (−0.2 % against the `L + 2304` ladder rungs). Table,
+state, exact commands and the Scream-P100 cross-machine reference: [`PREFILL-MEASUREMENT.md`](PREFILL-MEASUREMENT.md)
+§ *The standard cells*.
+
 ## Check it yourself
 
 `tests/` is the harness: the 500-item GSM8K and MMLU keys, the scoring against the dataset key

@@ -16,6 +16,24 @@ across two cards, the experts resident in HBM, the cards' sums meeting in pinned
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
 
+### Standard numbers (125 W, 512K depth)
+
+Ken's standard cell set (2026-12-26): **125 W per card, 512K context depth** (`--max-context 526592`, INT8 KV,
+`ENGINE_ENV` default), on main `99ab7bf` / binary `c7cff286…`:
+
+| cell | MI-Scream, 2× MI-25 (125 W) | Scream-P100, 2× P100 (125 W) — cross-machine, not paired |
+|---|---:|---|
+| 16K prefill read — NIAH cold prompt | **1,461.8 tok/s** (1,452.4–1,466.6, n=3) | — (P100 publishes a 36k read, not a 16K cell) |
+| 32K prefill read — NIAH cold prompt | **1,447.5 tok/s** (1,429.6–1,449.4, n=3) | 1,718 `strata-split-2` · 2,067 `q4e`, reading a 36k prompt |
+| decode at 512K context depth | **85.3 tok/s** greedy128 (acc 67.4 %, 3.46 tok/round) · **58.4 tok/s** sampled128 (acc 61.4 %, 1.73 tok/round) | at 529k tokens: read 1,415 / write 113.8 (`q4e`) · 1,200 / 95.4 (`strata-split-2`) |
+| 512K prefill read (optional) | **1,026.8 tok/s** (1,004.9–1,028.8, n=3) | — |
+
+The P100 figures are quoted from Scream-P100's `README.md` at `5800bb7` (2026-12-23, 2× Tesla P100 16 GB, 125 W a
+card, UD-Q4_K_XL): writing 153.0 (`q4e`) / 151.5 (`strata-split-2`), a 36k read 2,067 / 1,718, and 529k read/write
+1,415 / 113.8 and 1,200 / 95.4. The comparison is cross-machine and not paired — their read cells are a 36k prompt
+and a continued read at depth in one conversation, not these cold-prompt cells. State and exact commands for the
+MI-Scream cells: `docs/PREFILL-MEASUREMENT.md` § *The standard cells*.
+
 The original gfx900 port (bicktwister) reported 26–27 tok/s writing and ~368 tok/s prefill at a **120 W** cap on
 their machine; the rows above are the 2026-12-05 matched A/B at **150 W** and the Qwen4 work at **125 W**.
 The two Qwen4 rows are the 2026-12-24 re-measure on `main` (binary `89062b90…`, `tools/bench/perf.sh`, 125/125 W,
