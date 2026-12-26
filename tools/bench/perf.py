@@ -3,7 +3,10 @@
 
 Generation is the G7 protocol (three recorded prompts, temperature 0.8 seed 1, 128 new tokens,
 five interleaved rounds, medians) and prefill is one request per length at 100 / 1,000 / 4,000
-tokens, three reps, medians — the same shapes as docs/scream-qwen4-gfx900.md.
+tokens of repeated filler text, three reps, medians — the same shapes as
+docs/scream-qwen4-gfx900.md. The filler prefill ladder is the LEGACY cell: the standard prefill
+prompt is NIAH prose (tools/bench/prefill_long.py) and a filler number must not be compared with
+a NIAH one without saying so — see docs/PREFILL-MEASUREMENT.md.
 
 Reported, not adjudicated: numbers print beside the reference values from references.json and
 nothing fails for differing.
@@ -74,7 +77,7 @@ def main() -> int:
         for r in range(PREFILL_REPS):
             tag = tokenize("run %d of %d\n" % (r, n), a.tokenizer, a.model)
             ids = (tag + pool)[:n]
-            prefill_rows.append({"want": n, "rep": r})
+            prefill_rows.append({"want": n, "rep": r, "prompt_family": "filler"})
             gen.append("GEN 1 seed=0 temperature=0 %s" % ",".join(map(str, ids)))
 
     print("requests: %d (one load)" % len(gen))
@@ -90,13 +93,14 @@ def main() -> int:
 
     out = []
     for row, rec in zip(decode_rows + prefill_rows, recs):
-        if "prompt" in row:
+        if "want" not in row:
             row.update(tok_s=C.toks_per_s(rec), generated=rec["generated"],
                        drafts=[rec.get("drafts_accepted", 0), rec.get("drafts_offered", 0)],
                        tokens=rec["tokens"])
         else:
             row.update(prompt_tokens=rec["prompt_tokens"], prompt_ms=rec["prompt_ms"],
-                       rate=rec["prompt_tokens"] / (rec["prompt_ms"] / 1000.0) if rec["prompt_ms"] else 0.0)
+                       rate=rec["prompt_tokens"] / (rec["prompt_ms"] / 1000.0) if rec["prompt_ms"] else 0.0,
+                       reused=rec.get("reused", 0))
         out.append(row)
 
     print()
@@ -110,7 +114,7 @@ def main() -> int:
         per_prompt.append(med)
         line = '  %-46s median %6.2f  range %5.2f-%5.2f' % ('"%s"' % p[:44], med, lo, hi)
         print(line); summary.append(line)
-    allt = [r["tok_s"] for r in out if "prompt" in r]
+    allt = [r["tok_s"] for r in out if "want" not in r]
     mean_pp = sum(per_prompt) / len(per_prompt)
     line = "  per-prompt mean %6.2f   pooled ALL median %6.2f  (n=%d)" % (mean_pp, C.median(allt), len(allt))
     print(line); summary.append(line)
@@ -124,7 +128,8 @@ def main() -> int:
                            % (r["per_prompt_mean_tok_s"], r.get("cap_w"),
                               (mean_pp / r["per_prompt_mean_tok_s"] - 1) * 100))
 
-    summary += ["", "prefill (one request per length, %d reps, medians)" % PREFILL_REPS]
+    summary += ["", "prefill: FILLER text (legacy cell; NIAH prose is the standard, use prefill_long.py) "
+                    "— one request per length, %d reps, medians" % PREFILL_REPS]
     print()
     for n in PREFILL_LENGTHS:
         rs = sorted(x["rate"] for x in out if x.get("want") == n)
@@ -142,7 +147,10 @@ def main() -> int:
     man = C.manifest("perf", key, exe=a.exe, exe_sha256=C.sha256(a.exe), model=a.model,
                      kv=a.kv, protocol={"decode": "G7", "rounds": ROUNDS, "max_new": MAXNEW,
                                         "temp": TEMP, "seed": SEED,
-                                        "prefill": PREFILL_LENGTHS, "prefill_reps": PREFILL_REPS},
+                                        "prefill": PREFILL_LENGTHS, "prefill_reps": PREFILL_REPS,
+                                        "prefill_prompt": "filler", "prefill_cell": "cold prompt of length L",
+                                        "prefill_note": "filler text is the legacy prefill prompt; "
+                                                        "NIAH prose (prefill_long.py) is the standard"},
                      generation_tok_s=allt, per_prompt_mean_tok_s=mean_pp,
                      per_prompt_medians=per_prompt, prefill=out)
     (d / "raw.records.json").write_text(json.dumps(out, indent=1) + "\n")

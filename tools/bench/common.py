@@ -19,6 +19,8 @@ import platform
 import re
 import subprocess
 import sys
+import threading
+import time
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 RESULTS = REPO / "results"
@@ -56,6 +58,102 @@ def power_line() -> str:
         "/".join(str(c) for c in cap) or "?",
         "/".join("%.0f" % d for d in draw) or "?",
     )
+
+
+# ---------------------------------------------------------------- measured state (per point)
+
+def _hwmon_dirs() -> list[pathlib.Path]:
+    """hwmon dirs of the cards that expose a power cap (the MI-25s; the display card has none)."""
+    return [p.parent for p in _hwmon_glob("power1_cap")]
+
+
+def read_sclk_mhz() -> list[float | None]:
+    """Delivered sclk in MHz per card (hwmon `freq1_input`), not the pp_dpm_sclk state list."""
+    out = []
+    for hm in _hwmon_dirs():
+        try:
+            out.append(round(int((hm / "freq1_input").read_text().strip()) / 1e6, 1))
+        except (OSError, ValueError):
+            out.append(None)
+    return out
+
+
+def read_power_w() -> list[float | None]:
+    """Package power in W per card (hwmon `power1_input`, uW)."""
+    out = []
+    for hm in _hwmon_dirs():
+        try:
+            out.append(round(int((hm / "power1_input").read_text().strip()) / 1e6, 1))
+        except (OSError, ValueError):
+            out.append(None)
+    return out
+
+
+def read_vram_mib() -> list[float | None]:
+    """VRAM used per ROCm device index in MiB, via rocm-smi --showmeminfo vram. Best effort."""
+    try:
+        txt = subprocess.run(["/opt/rocm/bin/rocm-smi", "--showmeminfo", "vram"],
+                             capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    used = {int(g): int(b) for g, b in
+            re.findall(r"GPU\[(\d+)\][^\n]*VRAM Total Used Memory \(B\): (\d+)", txt)}
+    return [round(used[i] / 1048576.0, 1) if i in used else None for i in sorted(used)]
+
+
+def read_state() -> dict:
+    """The state a prefill point must be quoted with, read from sysfs (never recalled)."""
+    return {"cap_w": read_cap(), "sclk_mhz": read_sclk_mhz(),
+            "power_w": read_power_w(), "vram_used_mib": read_vram_mib()}
+
+
+class HwmonSampler:
+    """Sample sclk and package power on both cards every `interval` s while a run is in flight."""
+
+    def __init__(self, interval: float = 0.25):
+        self.interval = interval
+        self.samples: list[dict] = []
+        self._stop = threading.Event()
+        self._th: threading.Thread | None = None
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.samples.append({"t": time.time(), "sclk_mhz": read_sclk_mhz(),
+                                 "power_w": read_power_w()})
+            time.sleep(self.interval)
+
+    def start(self) -> "HwmonSampler":
+        self._th = threading.Thread(target=self._loop, daemon=True)
+        self._th.start()
+        return self
+
+    def stop(self) -> list[dict]:
+        self._stop.set()
+        if self._th:
+            self._th.join()
+        return self.samples
+
+
+def window_stats(samples: list[dict], t0: float, t1: float, skip_s: float = 0.0) -> dict:
+    """Per-card medians of sclk and power over samples in [t0 + skip_s, t1].
+
+    A window shorter than the sample interval has no sample inside it; then the sample nearest
+    the window's midpoint is used (marked `nearest: True`) rather than reporting nothing.
+    """
+    win = [s for s in samples if t0 + skip_s <= s["t"] <= t1]
+    nearest = False
+    if not win and samples and t1 >= t0:
+        mid = 0.5 * (t0 + t1)
+        win = [min(samples, key=lambda s: abs(s["t"] - mid))]
+        nearest = True
+    nc = len(win[0]["sclk_mhz"]) if win else 0
+    out = {"samples": len(win), "nearest": nearest, "sclk_mhz": [], "power_w": []}
+    for i in range(nc):
+        v = [s["sclk_mhz"][i] for s in win if s["sclk_mhz"][i] is not None]
+        out["sclk_mhz"].append(round(median(v), 1) if v else None)
+        v = [s["power_w"][i] for s in win if s["power_w"][i] is not None]
+        out["power_w"].append(round(median(v), 1) if v else None)
+    return out
 
 
 # ---------------------------------------------------------------- the proceed gate
@@ -202,6 +300,28 @@ class MiScream:
         e["LD_LIBRARY_PATH"] = "/opt/rocm/lib:" + e.get("LD_LIBRARY_PATH", "")
         return e
 
+    DONE_NAMES = ("generated", "prompt_tokens", "prompt_ms", "decode_ms", "finish",
+                  "drafts_accepted", "drafts_offered", "reused")
+
+    @classmethod
+    def _done_record(cls, line: str, cur: dict | None) -> dict:
+        # positional, engine-side: DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms>
+        #                             <finish> <drafts_accepted> <drafts_offered> <reused>
+        f = line.split()[1:]
+        rec = {}
+        for name, v in zip(cls.DONE_NAMES, f):
+            if name == "finish":
+                rec[name] = v
+            else:
+                try:
+                    rec[name] = int(v)
+                except ValueError:
+                    rec[name] = float(v)
+        for name in cls.DONE_NAMES:
+            rec.setdefault(name, 0 if name != "finish" else "")
+        rec["tokens"] = (cur or {}).get("tokens", [])
+        return rec
+
     def run(self, gen_lines: list[str], cwd: pathlib.Path | None = None):
         """Returns (records, raw_stdout). Raises RuntimeError if the engine never answered."""
         stdin = "\n".join(gen_lines) + "\n"
@@ -214,24 +334,7 @@ class MiScream:
                     cur = {"tokens": []}
                 cur["tokens"].append(int(line.split()[1]))
             elif line.startswith("DONE "):
-                # positional, engine-side: DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms>
-                #                             <finish> <drafts_accepted> <drafts_offered> <reused>
-                f = line.split()[1:]
-                names = ["generated", "prompt_tokens", "prompt_ms", "decode_ms", "finish",
-                         "drafts_accepted", "drafts_offered", "reused"]
-                rec = {}
-                for name, v in zip(names, f):
-                    if name == "finish":
-                        rec[name] = v
-                    else:
-                        try:
-                            rec[name] = int(v)
-                        except ValueError:
-                            rec[name] = float(v)
-                for name in names:
-                    rec.setdefault(name, 0 if name != "finish" else "")
-                rec["tokens"] = (cur or {}).get("tokens", [])
-                recs.append(rec)
+                recs.append(self._done_record(line, cur))
                 cur = None
             elif line.startswith("ERR"):
                 raise RuntimeError("engine error: " + line)
@@ -239,6 +342,62 @@ class MiScream:
             raise RuntimeError("engine produced no DONE lines (exit %d); tail: %s"
                                % (p.returncode, (p.stdout or p.stderr)[-400:]))
         return recs, p.stdout
+
+    def run_sampled(self, gen_lines: list[str], interval: float = 0.25,
+                    cwd: pathlib.Path | None = None):
+        """run() with hwmon sampling. Returns (records, raw_stdout, samples); each record
+        carries t_done (epoch s, when its DONE line was read) so the prompt window
+        [t_done - decode_ms - prompt_ms, t_done - decode_ms] can be cut from the samples.
+        """
+        stdin = "\n".join(gen_lines) + "\n"
+        p = subprocess.Popen(self.argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=self.env(),
+                             cwd=str(cwd or REPO / "engine"))
+        sampler = HwmonSampler(interval).start()
+        out_lines, err_tail = [], []
+
+        def rd_out():
+            for line in p.stdout:
+                out_lines.append((time.time(), line.rstrip("\n")))
+
+        def rd_err():
+            for line in p.stderr:
+                err_tail.append(line)
+                if len(err_tail) > 200:
+                    del err_tail[:100]
+
+        def wr_in():
+            p.stdin.write(stdin)
+            p.stdin.close()
+
+        th_i = threading.Thread(target=wr_in, daemon=True)
+        th_o = threading.Thread(target=rd_out, daemon=True)
+        th_e = threading.Thread(target=rd_err, daemon=True)
+        th_i.start(); th_o.start(); th_e.start()
+        try:
+            rc = p.wait(timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            p.kill(); p.wait(); sampler.stop()
+            raise RuntimeError("engine timed out after %d s" % self.timeout)
+        th_i.join(); th_o.join(); th_e.join()
+        samples = sampler.stop()
+        recs, cur = [], None
+        for t, line in out_lines:
+            if line.startswith("T "):
+                if cur is None:
+                    cur = {"tokens": []}
+                cur["tokens"].append(int(line.split()[1]))
+            elif line.startswith("DONE "):
+                rec = self._done_record(line, cur)
+                rec["t_done"] = t
+                recs.append(rec)
+                cur = None
+            elif line.startswith("ERR"):
+                raise RuntimeError("engine error: " + line)
+        if not recs:
+            raise RuntimeError("engine produced no DONE lines (exit %d); tail: %s"
+                               % (rc, ("\n".join(l for _, l in out_lines) or "".join(err_tail))[-400:]))
+        return recs, "\n".join(l for _, l in out_lines), samples
 
 
 def tokenize(text: str, tok_bin: str, model: str) -> list[int]:

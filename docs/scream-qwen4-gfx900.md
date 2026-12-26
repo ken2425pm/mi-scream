@@ -739,7 +739,7 @@ decode was two arms — delete the dead float warp-tree the exact sum had replac
 | `hc_bench`, T=8 | 183.8 µs | 123.3 µs | −33 % |
 | `hc_bench`, T=16 | 240.2 µs | 191.7 µs | −20 % |
 | G7 decode, 15 requests, 125 W | 79.77 | **92.5 tok/s** | +17 % |
-| 4K prefill, 3 requests, 125 W | 1,142.7 | 1,144.6 tok/s | flat |
+| 4K filler prefill, 3 requests, 125 W | 1,142.7 | 1,144.6 tok/s | flat |
 
 Every gate is identity rather than re-baseline: `mixed`, `R`, `inject`, `part`, `scratch` and `ssp` identical to
 the previous build at T=1..16, and identical token streams on a 100-item GSM8K slice (`e427b022…`) and a 100-item

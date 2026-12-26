@@ -11,8 +11,8 @@ across two cards, the experts resident in HBM, the cards' sums meeting in pinned
 | Model, 2x MI-25 16 GB                  | Measured        | Power | Note                                                       |
 | -------------------------------------- | --------------- | ----- | ---------------------------------------------------------- |
 | Qwen4-35B-A3B, UD-Q4_K_XL — decode     | **92.4 tok/s**  | 125 W | +17 % over the exact-`ssp` build it replaces; G7 protocol, 15 requests, mean of the three prompt medians (re-measured 2026-12-24: 92.41) |
-| Qwen4-35B-A3B, UD-Q4_K_XL — 4k prefill | **1,132 tok/s** | 125 W | median of 3 reps (1,093–1,161), re-measured 2026-12-24     |
-| Qwen4-35B-A3B, UD-Q4_K_XL — 32k prompt | **1,433 tok/s** | 125 W | median of 3 reps (1,425–1,461), `tools/bench/prefill_long.py`: NIAH prompt, 32,837 tok; 1,136 before the 2026-12-25 prefill merge |
+| Qwen4-35B-A3B, UD-Q4_K_XL — 4k filler prefill (legacy) | **1,132 tok/s** | 125 W | median of 3 reps (1,093–1,161), n=3, 4,000-token repeated-filler prompt, cold prompt; `perf.py`; filler is the legacy cell — NIAH prose is the standard |
+| Qwen4-35B-A3B, UD-Q4_K_XL — 32k prompt (NIAH) | **1,433 tok/s** | 125 W | median of 3 reps (1,425–1,461), n=3, NIAH prose prompt 32,837 tok, cold prompt, no warm-up rep dropped; `tools/bench/prefill_long.py`; 1,136 before the 2026-12-25 prefill merge |
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
 
@@ -20,15 +20,28 @@ The original gfx900 port (bicktwister) reported 26–27 tok/s writing and ~368 t
 their machine; the rows above are the 2026-12-05 matched A/B at **150 W** and the Qwen4 work at **125 W**.
 The two Qwen4 rows are the 2026-12-24 re-measure on `main` (binary `89062b90…`, `tools/bench/perf.sh`, 125/125 W,
 INT8 KV): G7 decode 92.41 tok/s mean of the three prompt medians (95.30 / 96.62 / 85.30; pooled median 95.30,
-n=15); prefill medians 193.9 (100 tok), 1,085.0 (1k), 1,132.0 (4k) tok/s. The bench's recorded references are
-92.54 / 182.6 / 1,092.3 / 1,142.7.
+n=15); prefill medians 193.9 (100 tok), 1,085.0 (1k), 1,132.0 (4k, filler text) tok/s. The bench's recorded
+references are 92.54 / 182.6 / 1,092.3 / 1,142.7.
 The 2026-12-25 prefill merge (six prompt-path changes: vectorised hc prep/mix and a rocBLAS solution for the hc
 down GEMM, SP via ring gather, attention PA_BATCH 256, rocBLAS solutions for qkvz/out/wo, gdn grid order and
-square-sum move) leaves the 100 / 1k / 4k cells flat (125 W cell, mid-merge build: 92.58 decode mean, 1,133.0
+square-sum move) leaves the 100 / 1k / 4k filler cells flat (125 W cell, mid-merge build: 92.58 decode mean, 1,133.0
 tok/s at 4k) and lifts the long-prompt path: one 16,384-row prompt chunk 13,438 → 10,814 ms, a 32k prompt
 1,136 → 1,433 tok/s (medians of 3 reps, `tools/bench/prefill_long.py`, 125/125 W; the new bench env alone takes
 the old binary to 1,262).
 Throughput is always quoted with the power cap it was measured at; on these cards the two are not separable.
+
+### Prefill measurement protocol
+
+The prefill rows name the prompt, length, reps and cap because all three move the number: the 4k **filler** cell
+(`perf.py`, legacy) reads 1,132 tok/s and the 4k **NIAH prose** cell reads 1,258 tok/s (+11 %) on the same cards
+and build family, and within NIAH 4k → 32k is +14 % more. Both are cold prompts of their length (empty
+conversation, `reused=0`), not a continued prefill at depth. The protocol is
+[`docs/PREFILL-MEASUREMENT.md`](docs/PREFILL-MEASUREMENT.md): NIAH prose is the standard prompt; one warm-up rep
+is discarded before 3 counted reps per length (rep 0 was fastest in all four 2026-12-25 NIAH cells, slowest in
+the filler 4k cell); each point quotes cap read at start, sclk and power over its prompt window, VRAM used, INT8
+KV, the effective `FNX_*` env, `reused=0`, binary sha256 and git head; before → after claims are same-session
+paired A/B. The 2026-12-25 NIAH cells were measured under the older rule (no warm-up dropped, n=3, binary
+`77114565…`) and their records say so; the ladder run under the new rule is a separate measurement.
 
 **Supported models are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
 geometry is **un-supported**: the code is still in the tree and still builds, but nothing here builds, tests or
@@ -129,7 +142,7 @@ stdin protocol:
 |---|---|---|
 | `smoke.sh --exe <bin>` | one load, one greedy answer; `--hc-bench <path>` adds the `k_hc` checksums at T=1..3 | ~2 min |
 | `perf.sh --exe <bin>` | G7 generation (15 requests, temp 0.8 seed 1, 128 tokens) and prefill at 100 / 1k / 4k | ~5 min |
-| `prefill_long.py --exe <bin>` | the 32k prompt cell: the NIAH prompt (needle 50 %, 32,837 tok), 3 reps, median | ~4 min |
+| `prefill_long.py --exe <bin> [--lengths 4096,16384,32768] [--warmup 1] [--reps 3]` | the prefill cell: the NIAH prose prompt (needle 50 %; 4,167 tok at 4k, 32,837 tok at 32k), a length ladder in one engine load, 1 warm-up rep discarded + 3 counted reps per length, median + range + n; records caps, sclk, VRAM, env, `reused` | ~6 min at 32k |
 | `accuracy.sh --exe <bin> --sets gsm8k,mmlu` | the 500-item sets, scored against the dataset key | ~65 min |
 | `trace.sh --exe <bin>` | kernel time by family through `rocprofv3` (`--window-ms` restricts to the last N ms of dispatch, `--from-db` re-aggregates a finished trace); writes a `report.html` — see [`docs/gfx900-profiling.md`](docs/gfx900-profiling.md) | one load |
 | `niah.py --exe <bin> --lengths 131072,262144,524288 --depths 0,20,50,80,100 [--hop 1\|3]` | needle-in-a-haystack retrieval at depth, scored on the returned token ids — see [`docs/NIAH-LONG-CONTEXT.md`](docs/NIAH-LONG-CONTEXT.md) | one load per length |
@@ -172,8 +185,10 @@ a build when broken, what "verified" means here, the dead ends, and the harness 
 per GPU: [`docs/NOTES_QWEN4_35B_A3B_GFX900.md`](docs/NOTES_QWEN4_35B_A3B_GFX900.md) and
 [`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md).
 Every `FNX_*` switch is in [`docs/SWITCHES.md`](docs/SWITCHES.md), a first run in
-[`docs/GUIDE.md`](docs/GUIDE.md), the Q8_0 tiling null in [`docs/NOTES_Q8S_TUNING.md`](docs/NOTES_Q8S_TUNING.md),
-the long-context retrieval ladder in [`docs/NIAH-LONG-CONTEXT.md`](docs/NIAH-LONG-CONTEXT.md).
+[`docs/GUIDE.md`](docs/GUIDE.md), the prefill measurement protocol in
+[`docs/PREFILL-MEASUREMENT.md`](docs/PREFILL-MEASUREMENT.md), the Q8_0 tiling null in
+[`docs/NOTES_Q8S_TUNING.md`](docs/NOTES_Q8S_TUNING.md), the long-context retrieval ladder in
+[`docs/NIAH-LONG-CONTEXT.md`](docs/NIAH-LONG-CONTEXT.md).
 
 ## Lineage
 
