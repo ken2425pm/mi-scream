@@ -21,22 +21,37 @@
   "prefill_long": {
     "prompt": "niah",
     "cap_w": 125,
-    "switches": "ENGINE_ENV default (FNX_PF_GATHER=ring FNX_HC_VEC=1 FNX_HC_DOWN_SOL=1 FNX_PF_SOL=3)",
+    "switches": "ENGINE_ENV default (FNX_PF_GATHER=ring FNX_HC_VEC=1 FNX_HC_DOWN_SOL=1 FNX_PF_SOL=3, FNX_PF_JOBV=6 -> p100_moe_mode 5 via main ad72cfa)",
     "reps": 3,
-    "warmup": 0,
+    "warmup": 1,
     "4096": {
-      "tok_s": 1258.2,
+      "tok_s": 1255.4,
       "prompt": "niah",
       "prompt_tokens": 4167,
-      "note": "4,167-token NIAH prompt (needle 50%), cold prompt, 3 reps, no warm-up dropped, median 1,258.2 (range 1,225.7-1,287.3), 125/125 W, main a2a8ea0 (77114565), run 20261225T213659Z. The prompt-content control against perf.py's 4k filler cell (1,132)."
+      "note": "ladder rung L=4096: 4,167-token NIAH prompt (needle 50%), cold prompt, 1 warm-up + 3 counted reps, median 1,255.4 (range 1,210.8-1,257.7), sclk 1,181/1,142 MHz, 125/125 W, main 6d99346 (c7cff286), run 20261226T081320Z. Ladder: 4k 1,255 -> 16k 1,465 -> 32k 1,450 -> 65k 1,419 -> 98k 1,385 -> 131k 1,360 -> 262k 1,246 -> 524k 1,027 tok/s."
     },
+    "16384": {"tok_s": 1464.8, "prompt": "niah", "prompt_tokens": 16457, "note": "ladder rung, median of 3 counted (1,458.8-1,470.8), run 20261226T081525Z"},
     "32768": {
-      "tok_s": 1433.4,
+      "tok_s": 1449.9,
       "prompt": "niah",
       "prompt_tokens": 32837,
-      "note": "32,837-token NIAH prompt (needle 50%), cold prompt, 3 reps, no warm-up dropped, median 1,433.4 (range 1,425.4-1,460.9), 125/125 W, main a2a8ea0 (77114565), run 20261225T211738Z. Paired in the same session: old build 89062b90 with the old bench env 1,135.8, with the new env 1,261.6. 2026-12-25 depth-probe single runs: 1,175 (89062b90) -> 1,446 (a2a8ea0)."
+      "note": "ladder rung L=32768: 32,837-token NIAH prompt (needle 50%), cold prompt, 1 warm-up + 3 counted reps, median 1,449.9 (range 1,446.8-1,452.8), sclk 1,125/1,089 MHz, 125/125 W, main 6d99346 (c7cff286), run 20261226T081811Z. Earlier same cell on binary 77114565 with warmup=0: 1,433.4 (1,425.4-1,460.9). Paired 2026-12-25 session: old build 89062b90 old bench env 1,135.8, new env 1,261.6."
     },
-    "note": "Cold-prompt NIAH cell (tools/bench/prefill_long.py); the recorded cells predate the warm-up rule (warmup=0, n=3) — the script now defaults to --warmup 1 --reps 3. Not a ladder: the two lengths were separate sessions on binary 77114565, not a single-load measurement on the current main."
+    "65536": {"tok_s": 1419.2, "prompt": "niah", "prompt_tokens": 65607, "note": "ladder rung, median of 3 counted (1,418.7-1,423.9), run 20261226T082146Z"},
+    "98304": {"tok_s": 1385.0, "prompt": "niah", "prompt_tokens": 98377, "note": "ladder rung, median of 3 counted (1,384.1-1,386.7), run 20261226T082654Z"},
+    "131072": {"tok_s": 1360.0, "prompt": "niah", "prompt_tokens": 131143, "note": "ladder rung, median of 3 counted (1,359.5-1,362.6), run 20261226T083342Z"},
+    "262144": {"tok_s": 1246.3, "prompt": "niah", "prompt_tokens": 262217, "note": "ladder rung, median of 3 counted (1,246.1-1,247.8), first rung that lends K/V pages (35 slots, 0.04 GiB), run 20261226T084210Z"},
+    "524288": {"tok_s": 1026.8, "prompt": "niah", "prompt_tokens": 524361, "note": "ladder rung, median of 3 counted (1,004.9-1,028.8), K/V pool lends 1,751 expert slots (1.88 GiB/card), run 20261226T085815Z"},
+    "ladder": {
+      "measured": "2026-12-26",
+      "git_head": "6d99346",
+      "exe_sha256": "c7cff28692b67b7842dde46f0504caae9d2da92a7b447ee8dcea4c5f935df412",
+      "max_context": "L + 2304, one engine load per rung",
+      "unit": "gpu-pf-ladder.service, gpu-lease 1e388438, 125/125 W",
+      "receipts": "results/prefill-long/miscream__UD-Q4_K_XL__INT8__125W/20261226T{081320,081525,081811,082146,082654,083342,084210,085815}Z",
+      "note": "NIAH prose cold-prompt ladder, one warm-up discarded + 3 counted reps per length, one engine load per rung; 4k 1255.4, 16k 1464.8, 32k 1449.9, 65k 1419.2, 98k 1385.0, 131k 1360.0, 262k 1246.3, 524k 1026.8 tok/s. sclk 1,125-1,134 / 1,088-1,090 MHz (16k-262k), 1,130/1,097 at 524k. ms/row linear in context 0.675 + 0.464 ns x L from 16k to 131k; 524k is 6.8 % above that line where the K/V pool borrows 1.88 GiB of expert slots. Wiki: queries/mi-scream-prefill-ladder-2026-12-26.md."
+    },
+    "note": "Cold-prompt NIAH cell (tools/bench/prefill_long.py), protocol docs/PREFILL-MEASUREMENT.md. These entries are the 2026-12-26 ladder on main 6d99346 (warmup=1, n=3, one engine load per rung, max-context L+2304); the 2026-12-25 cells (binary 77114565, warmup=0) read 4k 1,258.2 and 32k 1,433.4 and are superseded here — --warmup 0 reproduces them."
   },
   "accuracy": {
     "gsm8k": {"score": 398, "n": 500, "cap_w": 125, "note": "arm-B build, INT8 KV, 125 W"},

@@ -2,7 +2,8 @@
 
 > **This page is the P100 reference** (Megla123's Scream-P100). MI-Scream runs the same model on gfx900/MI-25:
 > see the top-level README for the AMD numbers (92.4 tok/s decode @ 125 W, 1,132 tok/s 4K filler prefill @ 125 W,
-> 1,433 tok/s 32K NIAH prompt @ 125 W, 79.6 % GSM8K / 81.6 % MMLU).
+> 1,450 tok/s 32K NIAH prompt @ 125 W — the 125 W NIAH ladder runs 4k 1,255 to 16k 1,465 to 524k 1,027 tok/s —
+> 79.6 % GSM8K / 81.6 % MMLU).
 
 > ⚠️ **Measured on one machine only.** The model came out on 4 Dec 2026 and this port was written
 > the same day. One other machine has run it since, with UD-IQ4_XS and pictures ("Pictures" below); more reports are welcome.

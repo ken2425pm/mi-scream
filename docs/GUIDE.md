@@ -57,14 +57,17 @@ Host settings that matter:
 |---|---|---|
 | Qwen4-35B-A3B, UD-Q4_K_XL — decode | **92.4 tok/s** | 125 W |
 | Qwen4-35B-A3B, UD-Q4_K_XL — 4K filler prefill (legacy) | **1,132 tok/s** | 125 W |
-| Qwen4-35B-A3B, UD-Q4_K_XL — 32K prompt (NIAH) | **1,433 tok/s** | 125 W |
+| Qwen4-35B-A3B, UD-Q4_K_XL — 32K prompt (NIAH) | **1,450 tok/s** | 125 W |
 | Flash-Next 177B, UD-Q4_K_XL — decode | **31.2 tok/s** | 150 W |
 | Flash-Next 177B — prefill, 3.8–4.0 K | **538.7 tok/s** | 150 W |
 
 Every throughput figure carries its power cap; on these cards the two are not separable. The Qwen4 prefill rows
 are cold prompts, medians of 3 reps: 4K is `tools/bench/perf.py`'s repeated-filler ladder (the legacy cell) and
-32K is `tools/bench/prefill_long.py`'s NIAH prose (32,837 tok). What must be quoted with a prefill number — prompt
-family, cell, n, range, caps, sclk, binary sha256 and git head — is in
+32K is `tools/bench/prefill_long.py`'s NIAH prose (32,837 tok), median of 3 counted reps after 1 warm-up on main
+`6d99346`. The 125 W NIAH length ladder (one engine load per rung, `--max-context` = L + 2304): 4k 1,255 · 16k
+**1,465** · 32k 1,450 · 65k 1,419 · 98k 1,385 · 131k 1,360 · 262k 1,246 · 524k 1,027 tok/s — the peak is at 16k,
+and 524k reads ~30 % below it (K/V pool lends 1.88 GiB of expert slots a card there). What must be quoted with a
+prefill number — prompt family, cell, n, range, caps, sclk, binary sha256 and git head — is in
 [`PREFILL-MEASUREMENT.md`](PREFILL-MEASUREMENT.md). Pre-switch Qwen4 is
 57.7 tok/s @ 125 W. The engine's answers diverge from llama.cpp by about a quantization step; the accuracy and
 the yardstick are in the [README](../README.md#correctness).

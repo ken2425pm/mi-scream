@@ -19,8 +19,11 @@ A prefill number is only a measurement if this sentence can be completed from it
 - Report median, range and **n** from the counted reps; say how many warm-up reps were discarded.
 - Never compare across prompt families, and **never compare a number from one session against
   another session's number** for a before → after claim — run a same-session paired A/B.
-- The 32k-and-4k pair is not a ladder unless it was measured in one load as a ladder (see
-  `prefill_long.py --lengths`).
+- A ladder is one session's cells on one binary at one cap: either one load with `prefill_long.py --lengths a,b,c`
+  (one `--max-context` = max(lengths) + 2304 for every rung) or one load per rung with `--lengths L`
+  (`--max-context` = L + 2304 — the engine sizes the K/V pool's own pages to the load's context, which is what the
+  2026-12-26 ladder did). Points from different sessions or builds (the 2026-12-25 4k and 32k cells) are a pair, not
+  a ladder.
 
 ## 1. What the quantity is
 
@@ -62,7 +65,9 @@ length/amortisation (+14 % from 4k to 32k within NIAH) — and must not be writt
 
 A depth cell is a separate measurement and is labelled as one. Prefill falls as context grows
 (the pre-merge depth-probe ladder read 32k 1,175 → 131k 1,114 → 262k 1,030 → 524k 908 tok/s,
-binary 89062b90); never present one point as the curve.
+binary 89062b90; the 2026-12-26 NIAH ladder on main 6d99346, 125/125 W, reads 4k 1,255 → 16k 1,465 → 32k 1,450 →
+65k 1,419 → 98k 1,385 → 131k 1,360 → 262k 1,246 → 524k 1,027 tok/s, and 524k is the rung where the
+K/V pool lends 1,751 expert slots — 1.88 GiB a card); never present one point as the curve.
 
 ## 4. Reps and the warm-up
 

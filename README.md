@@ -12,7 +12,7 @@ across two cards, the experts resident in HBM, the cards' sums meeting in pinned
 | -------------------------------------- | --------------- | ----- | ---------------------------------------------------------- |
 | Qwen4-35B-A3B, UD-Q4_K_XL — decode     | **92.4 tok/s**  | 125 W | +17 % over the exact-`ssp` build it replaces; G7 protocol, 15 requests, mean of the three prompt medians (re-measured 2026-12-24: 92.41) |
 | Qwen4-35B-A3B, UD-Q4_K_XL — 4k filler prefill (legacy) | **1,132 tok/s** | 125 W | median of 3 reps (1,093–1,161), n=3, 4,000-token repeated-filler prompt, cold prompt; `perf.py`; filler is the legacy cell — NIAH prose is the standard |
-| Qwen4-35B-A3B, UD-Q4_K_XL — 32k prompt (NIAH) | **1,433 tok/s** | 125 W | median of 3 reps (1,425–1,461), n=3, NIAH prose prompt 32,837 tok, cold prompt, no warm-up rep dropped; `tools/bench/prefill_long.py`; 1,136 before the 2026-12-25 prefill merge |
+| Qwen4-35B-A3B, UD-Q4_K_XL — 32k prompt (NIAH) | **1,450 tok/s** | 125 W | ladder rung: median of 3 reps (1,447–1,453) after 1 warm-up, NIAH prose prompt 32,837 tok (needle 50 %), cold prompt; `tools/bench/prefill_long.py` on main `6d99346`; the curve below — 1,433 on the 2026-12-25 build, 1,136 before the merge |
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
 
@@ -34,14 +34,22 @@ Throughput is always quoted with the power cap it was measured at; on these card
 
 The prefill rows name the prompt, length, reps and cap because all three move the number: the 4k **filler** cell
 (`perf.py`, legacy) reads 1,132 tok/s and the 4k **NIAH prose** cell reads 1,258 tok/s (+11 %) on the same cards
-and build family, and within NIAH 4k → 32k is +14 % more. Both are cold prompts of their length (empty
-conversation, `reused=0`), not a continued prefill at depth. The protocol is
+and build family, and within NIAH 4k → 32k is +15 % more (1,255 → 1,450 on the 2026-12-26 ladder below). Both are
+cold prompts of their length (empty conversation, `reused=0`), not a continued prefill at depth. The protocol is
 [`docs/PREFILL-MEASUREMENT.md`](docs/PREFILL-MEASUREMENT.md): NIAH prose is the standard prompt; one warm-up rep
 is discarded before 3 counted reps per length (rep 0 was fastest in all four 2026-12-25 NIAH cells, slowest in
 the filler 4k cell); each point quotes cap read at start, sclk and power over its prompt window, VRAM used, INT8
 KV, the effective `FNX_*` env, `reused=0`, binary sha256 and git head; before → after claims are same-session
 paired A/B. The 2026-12-25 NIAH cells were measured under the older rule (no warm-up dropped, n=3, binary
-`77114565…`) and their records say so; the ladder run under the new rule is a separate measurement.
+`77114565…`) and their records say so; the ladder under the new rule is the 2026-12-26 run below.
+
+The **125 W NIAH ladder** (main `6d99346`, binary `c7cff286…`, 125/125 W, one engine load per rung with
+`--max-context` = L + 2304, 1 warm-up + 3 counted reps per length): 4k 1,255 · 16k **1,465** · 32k 1,450 ·
+65k 1,419 · 98k 1,385 · 131k 1,360 · 262k 1,246 · 524k 1,027 tok/s. The peak is at 16k; from 16k to 131k the
+cost per row is linear in context (0.675 ms/row + 0.46 ns per context token) and the clock is flat at
+1,125–1,134 / 1,088–1,090 MHz; at 262k the K/V pool first lends expert slots (35, 0.04 GiB a card) and at 524k it
+lends 1,751 slots (1.88 GiB a card), the one rung that sits above that line (0.980 vs 0.918 ms/row). A 524k prompt
+therefore reads ~30 % below the 16k peak at 125 W. Record: `queries/mi-scream-prefill-ladder-2026-12-26.md`.
 
 **Supported models are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
 geometry is **un-supported**: the code is still in the tree and still builds, but nothing here builds, tests or
