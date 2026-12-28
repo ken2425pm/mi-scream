@@ -1,0 +1,202 @@
+// c3_serve.cpp — the Cascade-3 engine process for the bench harness (C3-10): the same line protocol sfnx speaks
+// (token ids on stdin/stdout, the server tokenizes): GEN <max_new> [key=value ...] <ids csv> -> T <id> per token,
+// DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> 0 0 0, then prints "READY <max_ctx> stop" once
+// the model is loaded. Banana: the model has no draft block (no MTP): --mtp / --draft-vocab / --spec / --lookup are
+// accepted and ignored. No chat template, no stop strings (temperature=0 greedy; temperature>0 plain softmax sampling).
+//
+//   c3_serve --serve --native /media/ken/data/llm/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf [--max-context N]
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../src/c3_engine.hpp"
+#include "../src/model.hpp"
+
+namespace {
+
+uint64_t rng_next(uint64_t& s) {
+    s += 0x9E3779B97F4A7C15ull;
+    uint64_t z = s;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+int pick_token(const std::vector<float>& lg, double temp, uint64_t seed, int top_k, int gen_so_far) {
+    const int V = (int) lg.size();
+    if (temp <= 0.0) {   // greedy: argmax, lowest index on ties
+        int best = 0;
+        for (int i = 1; i < V; ++i)
+            if (lg[(size_t) i] > lg[(size_t) best]) best = i;
+        return best;
+    }
+    // softmax over the full vocab (host), optional top-k
+    double mx = lg[0];
+    for (int i = 1; i < V; ++i) mx = std::fmax(mx, (double) lg[(size_t) i]);
+    std::vector<int> cand;
+    if (top_k > 0 && top_k < V) {
+        std::vector<int> idx((size_t) V);
+        for (int i = 0; i < V; ++i) idx[(size_t) i] = i;
+        std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(),
+                          [&](int a, int b) { return lg[(size_t) a] > lg[(size_t) b]; });
+        cand.assign(idx.begin(), idx.begin() + top_k);
+    } else {
+        cand.resize((size_t) V);
+        for (int i = 0; i < V; ++i) cand[(size_t) i] = i;
+    }
+    double Z = 0.0;
+    std::vector<double> p(cand.size());
+    for (size_t i = 0; i < cand.size(); ++i) {
+        const double e = std::exp(((double) lg[(size_t) cand[i]] - mx) / temp);
+        p[i] = e;
+        Z += e;
+    }
+    uint64_t st = seed ? seed ^ (uint64_t) gen_so_far * 0x9E3779B97F4A7C15ull : 0x5EED5EED00000000ull + (uint64_t) gen_so_far;
+    double u = (double) (rng_next(st) >> 11) * (1.0 / 9007199254740992.0) * Z;
+    double acc = 0.0;
+    for (size_t i = 0; i < cand.size(); ++i) {
+        acc += p[i];
+        if (u <= acc) return cand[i];
+    }
+    return cand.back();
+}
+
+std::vector<int> parse_ids(const std::string& csv) {
+    std::vector<int> ids;
+    std::string cur;
+    for (size_t i = 0; i <= csv.size(); ++i) {
+        const char ch = i < csv.size() ? csv[i] : ',';
+        if (ch == ',') {
+            if (!cur.empty()) ids.push_back(std::atoi(cur.c_str()));
+            cur.clear();
+        } else if (ch >= '0' && ch <= '9') {
+            cur.push_back(ch);
+        }
+    }
+    return ids;
+}
+
+double now_ms() {
+    return (double) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1000.0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string model;
+    int max_ctx = 32768;
+    bool serve = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string k = argv[i];
+        if (k == "--serve") serve = true;
+        else if (k == "--native" && i + 1 < argc) model = argv[++i];
+        else if (k == "--max-context" && i + 1 < argc) max_ctx = std::atoi(argv[++i]);
+        else if (k == "--mtp" || k == "--draft-vocab" || k == "--spec" || k == "--lookup" || k == "--conversation-cache-mib" ||
+                 k == "--batch") { if (i + 1 < argc) ++i; }   // no draft block, single slot: accepted and ignored
+        else { std::fprintf(stderr, "c3_serve: unknown argument %s\n", k.c_str()); return 2; }
+    }
+    if (!serve || model.empty()) {
+        std::fprintf(stderr, "usage: c3_serve --serve --native MODEL.gguf [--max-context N]\n");
+        return 2;
+    }
+    try {
+        fnx::C3Engine eng;
+        eng.load(model, max_ctx);
+        const int eos = eng.eos(), V = eng.vocab();
+        std::printf("READY %d stop\n", max_ctx);
+        std::fflush(stdout);
+        std::fprintf(stderr, "c3_serve: READY max_ctx %d eos %d vocab %d\n", max_ctx, eos, V);
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) continue;
+            std::istringstream ss(line);
+            std::string cmd;
+            ss >> cmd;
+            if (cmd == "GEN") {
+                long max_new = 0;
+                ss >> max_new;
+                std::vector<std::string> fields;
+                std::string f;
+                while (ss >> f) fields.push_back(f);
+                double temp = 0.0;
+                uint64_t seed = 0;
+                int top_k = 0;
+                std::string csv;
+                for (size_t i = 0; i < fields.size(); ++i) {
+                    const size_t eq = fields[i].find('=');
+                    const bool last = (i + 1 == fields.size());
+                    if (last && eq == std::string::npos) { csv = fields[i]; break; }
+                    if (eq != std::string::npos) {
+                        const std::string key = fields[i].substr(0, eq), val = fields[i].substr(eq + 1);
+                        if (key == "temperature") temp = std::atof(val.c_str());
+                        else if (key == "seed") seed = std::strtoull(val.c_str(), nullptr, 10);
+                        else if (key == "top_k") top_k = std::atoi(val.c_str());
+                        // other keys (top_p, min_p, ...) ignored: plain softmax sampling
+                    } else if (last) {
+                        csv = fields[i];
+                    }
+                }
+                std::vector<int> ids = parse_ids(csv);
+                if (ids.empty() || (long) ids.size() > max_ctx) {
+                    std::printf("ERR GEN: prompt %zu tokens vs max_ctx %d\n", ids.size(), max_ctx);
+                    std::fflush(stdout);
+                    continue;
+                }
+                const int n = (int) ids.size();
+                eng.reset();
+                std::vector<float> xh((size_t) fnx::MAXT * fnx::N);
+                const double t0 = now_ms();
+                int pos = 0, lastT = 0;
+                for (; pos < n; pos += fnx::MAXT) {
+                    lastT = std::min(fnx::MAXT, n - pos);
+                    eng.embed(&ids[(size_t) pos], lastT, xh.data());
+                    eng.forward(xh.data(), pos, lastT);
+                }
+                const double prompt_ms = now_ms() - t0;
+                std::vector<float> lg;
+                eng.logits(xh.data() + (size_t) (lastT - 1) * fnx::N, lg);
+                const double td = now_ms();
+                int generated = 0;
+                std::string finish = "length";
+                int tok = pick_token(lg, temp, seed, top_k, 0);
+                for (;;) {
+                    if (tok == eos) { finish = "stop"; break; }
+                    std::printf("T %d\n", tok);
+                    std::fflush(stdout);
+                    ++generated;
+                    if (generated >= (int) max_new) { finish = "length"; break; }
+                    eng.embed(&tok, 1, xh.data());
+                    eng.forward(xh.data(), n + generated - 1, 1);
+                    eng.logits(xh.data(), lg);
+                    tok = pick_token(lg, temp, seed, top_k, generated);
+                }
+                const double decode_ms = now_ms() - td;
+                std::printf("DONE %d %d %.1f %.1f %s 0 0 0\n", generated, n, prompt_ms, decode_ms, finish.c_str());
+                std::fflush(stdout);
+                std::fprintf(stderr, "c3_serve: prompt %d tokens %.1f ms, %d generated %.1f ms (%.2f tok/s), finish %s\n",
+                             n, prompt_ms, generated, decode_ms, decode_ms > 0 ? generated * 1000.0 / decode_ms : 0.0,
+                             finish.c_str());
+            } else if (cmd == "STOP" || cmd == "BSTOP" || cmd == "BYIELD") {
+                // single-request mode: nothing to cancel
+            } else {
+                std::printf("ERR unknown command %s\n", cmd.c_str());
+                std::fflush(stdout);
+            }
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "c3_serve: %s\n", e.what());
+        std::printf("ERR %s\n", e.what());
+        std::fflush(stdout);
+        return 1;
+    }
+    return 0;
+}
