@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "c3_load.hpp"
 #include "card_check.hpp"
 #include "env.hpp"
 #include "rope_gguf.hpp"
@@ -1185,7 +1186,7 @@ struct MtpFiles {
         constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
-#if !FNX_27B && !FNX_Q35
+#if !FNX_27B && !FNX_Q35 && !FNX_C3
         static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
 #endif
         std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -1554,6 +1555,10 @@ static void check_supported(const Gguf& g) {
 }
 
 Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+#if FNX_C3
+    c3_load(*this, how, store, image);   // src/c3_load.cpp: nemotron_h_moe validation, the placement plan, the C3 device loader
+    return;
+#else
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1777,6 +1782,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (cache < 0.05 * (disk + cache)) std::snprintf(rate, sizeof rate, " at %.2f GB/s", disk / st.read_seconds());
     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+#endif  // !FNX_C3
 }
 
 // FNX_EXPERT_MASK=file (maska_patch.py): one line a layer, "layer e e ...", the experts kept (indices of the full model);
@@ -2140,7 +2146,7 @@ void card_fields(CardW& c, F f) {
     f(c.vmap), f(c.head_norm), f(c.head_down), f(c.head_up), f(c.out), f(c.ple_key), f(c.ple_value), f(c.ple_norm_key),
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
-#if !FNX_27B && !FNX_Q35   // the 27B and Qwen4-35B have no holder (plain loads only)
+#if !FNX_27B && !FNX_Q35 && !FNX_C3   // the 27B, Qwen4-35B and Cascade-3 have no holder (plain loads only)
 // 1008: the permanent experts (perm_*, ExpertCache n_dyn; FNX_EXPERT_DYN_GIB) are not in card_fields: the holder never has them
 static_assert(sizeof(CardW) == 1008, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif

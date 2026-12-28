@@ -61,21 +61,27 @@ elseif(NOT STRATA_SPLIT_ARCH)
   endif()
 endif()
 
-# the model a build is for: fnx (Qwen3.8-Flash-Next, the default) or q35 (Qwen4-35B-A3B, src/model.hpp's second geometry;
-# VODNIK-qwen4-35b.md). One geometry a binary: model.hpp refuses a build without FNX_Q35
-set(SCREAM_MODEL "fnx" CACHE STRING "the model the engine is built for: fnx or q35")
+# the model a build is for: fnx (Qwen3.8-Flash-Next, the default), q35 (Qwen4-35B-A3B, src/model.hpp's second geometry;
+# VODNIK-qwen4-35b.md) or c3 (Nemotron Cascade 3 30B-A3B, nemotron_h_moe, the c3 geometry; FNX_C3). One geometry a
+# binary: model.hpp refuses a build without FNX_Q35
+set(SCREAM_MODEL "fnx" CACHE STRING "the model the engine is built for: fnx, q35 or c3")
 if(SCREAM_MODEL STREQUAL "q35")
   set(_fnx_q35 1)
+  set(_fnx_c3 0)
+elseif(SCREAM_MODEL STREQUAL "c3")
+  set(_fnx_q35 0)
+  set(_fnx_c3 1)
 elseif(SCREAM_MODEL STREQUAL "fnx")
   set(_fnx_q35 0)
+  set(_fnx_c3 0)
 else()
-  message(FATAL_ERROR "SCREAM_MODEL: fnx or q35, not ${SCREAM_MODEL}")
+  message(FATAL_ERROR "SCREAM_MODEL: fnx, q35 or c3, not ${SCREAM_MODEL}")
 endif()
 
 set(_sp ${CMAKE_CURRENT_SOURCE_DIR})
 set(_sp_engine
     ${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/elastic.cpp ${_sp}/src/moe_mma.cu ${_sp}/src/p100_moe.cu ${_sp}/src/engine.cu
-    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/tools/sfnx.cpp)
+    ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/session.cpp ${_sp}/src/batch.cpp ${_sp}/src/c3_load.cpp ${_sp}/tools/sfnx.cpp)
 # the CPU expert path's decoders and pool (FNX_CPU_EXPERTS, src/p100_cpu.cuh): plain C++, the host compiler's (its AVX2 kernels are
 # target-attributed functions chosen at run time)
 list(APPEND _sp_engine ${_sp}/src/cpu_experts.cpp)
@@ -89,7 +95,7 @@ if(_fnx_hip)
 else()
   set(_fnx_lang CUDA)
 endif()
-set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/store.cpp ${_sp}/src/elastic.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
+set_source_files_properties(${_sp}/src/gguf.cpp ${_sp}/src/model.cpp ${_sp}/src/c3_load.cpp ${_sp}/src/store.cpp ${_sp}/src/elastic.cpp ${_sp}/src/session.cpp ${_sp}/src/batch.cpp
                             ${_sp}/tools/sfnx.cpp PROPERTIES LANGUAGE ${_fnx_lang})
 if(_fnx_hip)
   set_source_files_properties(${_sp}/src/moe_mma.cu ${_sp}/src/engine.cu ${_sp}/src/engine_common.cu ${_sp}/src/prefill.cu ${_sp}/src/selftest.cu PROPERTIES LANGUAGE HIP)
@@ -105,6 +111,9 @@ foreach(_p RANGE 0 8)
   list(APPEND _sp_kparts ${_f})
 endforeach()
 
+# SCREAM_MODEL=c3: the engine target (kernels.cu, prefill.cu, p100_moe.cu) is the C3-5..10 work; the host-only loader
+# check below builds now
+if(NOT SCREAM_MODEL STREQUAL "c3")
 foreach(_n ${STRATA_SPLIT_CARDS})
   if(NOT _n MATCHES "^[234]$")
     message(FATAL_ERROR "STRATA_SPLIT_CARDS: 2, 3 or 4, not ${_n}")
@@ -115,7 +124,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
     # HIP: src/hip first (cuda.h, mma.h stand-ins), the force-included fnx_hip.h after the tree's cuda_runtime.h shim
     target_include_directories(${_t} PRIVATE ${_sp}/src/hip ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda
                                ${STRATA_GGML_DIR}/ggml/src ${STRATA_GGML_DIR}/ggml/include)
-    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_HOSTRING=1 FNX_HIP=1 GGML_USE_HIP=1
+    target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_C3=${_fnx_c3} FNX_HOSTRING=1 FNX_HIP=1 GGML_USE_HIP=1
                                FNX_DIR="${_sp}")
     target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_sp}/src/hip/fnx_hip.h>")
     target_link_libraries(${_t} PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
@@ -126,7 +135,7 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   endif()
   target_include_directories(${_t} PRIVATE ${_sp}/src ${_sp}/tools ${STRATA_GGML_DIR}/ggml/src/ggml-cuda ${STRATA_GGML_DIR}/ggml/src
                              ${STRATA_GGML_DIR}/ggml/include)
-  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
+  target_compile_definitions(${_t} PRIVATE FNX_NCARD=${_n} FNX_ARCH=${STRATA_SPLIT_ARCH} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_C3=${_fnx_c3} FNX_HOSTRING=1 FNX_PF_JOB=${STRATA_SPLIT_PF_JOB}
                              FNX_DIR="${_sp}")
   target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math --expt-relaxed-constexpr -Wno-deprecated-gpu-targets>)
   set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${STRATA_SPLIT_ARCH}-real" CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
@@ -137,15 +146,26 @@ foreach(_n ${STRATA_SPLIT_CARDS})
   # libcudart shared: every runtime call the binary can make is then visible to `nm -D --undefined-only` (the no-peer test reads it)
   set_target_properties(${_t} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endforeach()
+endif()   # NOT SCREAM_MODEL == c3
+
+# the FNX_C3 loader's host-only check (nemotron_h_moe geometry validation, the placement plan, the Q5_0 -> Q5_1
+# repack test): plain C++, no GPU, any build
+list(GET STRATA_SPLIT_CARDS 0 _n0_c3)
+add_executable(split_c3_load_check ${_sp}/tools/c3_load_check.cpp ${_sp}/src/c3_load.cpp ${_sp}/src/gguf.cpp)
+target_include_directories(split_c3_load_check PRIVATE ${_sp}/src ${_sp}/tools)
+target_compile_definitions(split_c3_load_check PRIVATE FNX_NCARD=${_n0_c3} FNX_27B=0 FNX_Q35=0 FNX_C3=1)
+target_compile_features(split_c3_load_check PRIVATE cxx_std_17)
+set_target_properties(split_c3_load_check PROPERTIES CUDA_ARCHITECTURES OFF)
+add_test(NAME split_c3_load_check COMMAND split_c3_load_check)
 
 # the CPU unit tests sFNX ships (split rule, ring plan, card checks, batch plan, rope, input parser) and the learned
 # MTP stop rule (stop_iso_test): plain C++, no GPU
-if(STRATA_BUILD_TESTS)
+if(STRATA_BUILD_TESTS AND NOT SCREAM_MODEL STREQUAL "c3")
   list(GET STRATA_SPLIT_CARDS 0 _n0)
   foreach(_tt batch_plan_test pf_ring_plan_test card_check_test rope_test sfnx_input_test peer_policy_test rccl_policy_test selftest_policy_test stop_iso_test)
     add_executable(split_${_tt} ${_sp}/tools/${_tt}.cpp)
     target_include_directories(split_${_tt} PRIVATE ${_sp}/src ${_sp}/tools)
-    target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0 FNX_Q35=${_fnx_q35})
+    target_compile_definitions(split_${_tt} PRIVATE FNX_NCARD=${_n0} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_C3=${_fnx_c3})
     target_compile_features(split_${_tt} PRIVATE cxx_std_17)
     set_target_properties(split_${_tt} PROPERTIES CUDA_ARCHITECTURES OFF)
     find_package(Threads REQUIRED)
@@ -169,7 +189,7 @@ if(STRATA_BUILD_TESTS)
   # the load-time conversion's oracle tool (tests/split/convert_check.py compares its output with gguf-py on a real file; not a ctest)
   add_executable(split_convert_dump ${_sp}/tools/convert_dump.cpp ${_sp}/src/gguf.cpp)
   target_include_directories(split_convert_dump PRIVATE ${_sp}/src ${_sp}/tools)
-  target_compile_definitions(split_convert_dump PRIVATE FNX_NCARD=${_n0} FNX_27B=0 FNX_Q35=${_fnx_q35})
+  target_compile_definitions(split_convert_dump PRIVATE FNX_NCARD=${_n0} FNX_27B=0 FNX_Q35=${_fnx_q35} FNX_C3=${_fnx_c3})
   target_compile_features(split_convert_dump PRIVATE cxx_std_17)
   set_target_properties(split_convert_dump PROPERTIES CUDA_ARCHITECTURES OFF)
   target_link_libraries(split_convert_dump PRIVATE Threads::Threads)
