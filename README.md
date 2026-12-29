@@ -15,6 +15,8 @@ across two cards, the experts resident in HBM, the cards' sums meeting in pinned
 | Qwen4-35B-A3B, UD-Q4_K_XL — 32k prompt (NIAH) | **1,450 tok/s** | 125 W | ladder rung: median of 3 reps (1,447–1,453) after 1 warm-up, NIAH prose prompt 32,837 tok (needle 50 %), cold prompt; `tools/bench/prefill_long.py` on main `6d99346`; the curve below — 1,433 on the 2026-12-25 build, 1,136 before the merge |
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — decode, short context | **44.6 tok/s** | 125 W | branch `c3/geometry` @ `442082b` (`c3_serve`, 22.4 ms/token, 8 greedy tokens); no MTP; **gates partial** (`t_f168ae43`) |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — 4K needle prompt read | **31.06 s** (136 tok/s) | 125 W | branch `c3/geometry` @ `442082b`; 4,239-token prompt; answer `crimson-heron-4821` matches the llama.cpp oracle |
 
 ### Standard numbers (125 W, 512K depth)
 
@@ -69,10 +71,15 @@ cost per row is linear in context (0.675 ms/row + 0.46 ns per context token) and
 lends 1,751 slots (1.88 GiB a card), the one rung that sits above that line (0.980 vs 0.918 ms/row). A 524k prompt
 therefore reads ~30 % below the 16k peak at 125 W. Record: `queries/mi-scream-prefill-ladder-2026-12-26.md`.
 
-**Supported models are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
+**Supported models on `main` are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
 geometry is **un-supported**: the code is still in the tree and still builds, but nothing here builds, tests or
 measures it, and the row-split geometry has never been validated at its widths — `engine/src/model.hpp` says so
 at the 27B branch.
+
+**Nemotron Cascade 3 30B-A3B** (`C3=1`, `nemotron_h_moe`, the fourth geometry `FNX_C3`) is **in progress on branch
+`c3/geometry`** — engine, component kernel gates, the 4K needle answer and NIAH 4K pass; the 32K/512K NIAH gates,
+the 500+500 accuracy gate and the 125 W standard cells are still open. Not merged to `main`. See
+[`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
 
 ## Status
 
@@ -199,6 +206,11 @@ Q35=1 bash build.sh
 # Flash-Next geometry (default)
 bash build.sh
 # -> build-gfx900/mi-scream
+
+# Nemotron Cascade 3 30B-A3B geometry (FNX_C3=1; host loader check first)
+C3=1 bash build.sh
+bash engine/tools/build-c3-serve.sh
+# -> build-gfx900-c3/c3_load_check, build-gfx900-c3/c3_serve
 ```
 
 The Strata and llama.cpp headers are vendored in `third_party/`; a clone is all you need to build.
@@ -208,8 +220,9 @@ One geometry per binary (`engine/src/model.hpp`). The CUDA/P100 path (the `CMake
 
 **Working on the engine?** [`docs/NOTES.md`](docs/NOTES.md) is the engineer's notebook — the invariants that cost
 a build when broken, what "verified" means here, the dead ends, and the harness quirks. It is split per model and
-per GPU: [`docs/NOTES_QWEN4_35B_A3B_GFX900.md`](docs/NOTES_QWEN4_35B_A3B_GFX900.md) and
-[`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md).
+per GPU: [`docs/NOTES_QWEN4_35B_A3B_GFX900.md`](docs/NOTES_QWEN4_35B_A3B_GFX900.md),
+[`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md) and (branch
+`c3/geometry`) [`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
 Every `FNX_*` switch is in [`docs/SWITCHES.md`](docs/SWITCHES.md), a first run in
 [`docs/GUIDE.md`](docs/GUIDE.md), the prefill measurement protocol in
 [`docs/PREFILL-MEASUREMENT.md`](docs/PREFILL-MEASUREMENT.md), the Q8_0 tiling null in

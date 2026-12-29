@@ -1,0 +1,150 @@
+# NOTES — Nemotron Cascade 3 30B-A3B on gfx900
+
+| | |
+|---|---|
+| **LLM** | **Nemotron-Labs-Cascade-3-30B-A3B** — hybrid Mamba-2 / attention / MoE, Q4_K_M (`nemotron_h_moe`) |
+| **GPU** | 2 × AMD Radeon Instinct **MI-25** (Vega10, **gfx900**), 16 GB HBM2 each |
+| **Build** | `C3=1 bash build.sh` (host loader check) then `bash engine/tools/build-c3-serve.sh` → `build-gfx900-c3/c3_serve` |
+| **Geometry** | `FNX_C3`: `N=2688, NL=52, NEXP=128, TOPK=6, FF=1856, FF_SH=3712`; Mamba-2 `64 heads x 64 x state 128` / 8 groups / conv 4; NoPE GQA `32 Q / 2 KV / 128` |
+| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K needle and 4K NIAH gates pass; 32K/512K NIAH, 500+500 accuracy and the 125 W perf cells are still open (`t_f168ae43`). Not merged to `main`, not pushed. |
+| **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
+
+## Geometry (measured from the GGUF header: `gguf_facts.out` beside the plan)
+
+- **52 blocks, one sublayer each** (pattern `SESESAESESESAESESESAESESESAESESESAESESESESAESESESESE`):
+  23 Mamba-2 (`S`), 6 attention (`A`: blocks **5, 12, 19, 26, 33, 42**), 23 MoE (`E`: blocks 1, 3, 6, 8, 10, 13, 15, 17,
+  20, 22, 24, 27, 29, 31, 34, 36, 38, 40, 43, 45, 47, 49, 51). Every block has one `attn_norm` RMSNorm first.
+- **Mamba-2** (23 blocks): `ssm_in` `N -> 10304` = z(4096) | x(4096) | B(8x128) | C(8x128) | dt(64); conv1d kernel 4
+  over `x|B|C` (6144 ch) + bias then SiLU; `dt_sp = softplus(dt + ssm_dt.bias)` **no clamp** (the HF config default
+  `mamba_dt_limit = (0, inf)` makes its clamp a no-op; llama.cpp applies none); `A = ssm_a` used directly (already
+  `-exp(A_log)`); `S = exp(dt* A) S + (x*dt) outer B`, `y = C.S + D*x`; gate `silu(z) * y`, grouped RMSNorm
+  512-wide (8 heads a group, eps 1e-5, gate before norm), `ssm_norm`; `ssm_out` `4096 -> N`.
+- **Attention** (6 blocks): **NoPE**, GQA 32 Q / 2 KV / head_dim 128, scale `1/sqrt(128)`, dense causal, no q/k norm,
+  no bias. (`rope.dimension_count = 84` in the GGUF is unused; llama.cpp `nemotron-h.cpp` applies no rope.)
+- **MoE** (23 blocks): 128 routed experts, top-6; **ungated relu(x)^2** up `N -> 1856` then down `1856 -> N`;
+  router `ffn_gate_inp` F32 `[N, 128]` on the block input, `probs = sigmoid(logits)`, selection on
+  `probs + exp_probs_b` (score space), top-6 ties lower expert index first, `weights = probs / max(sum, 6.103515625e-5) * 2.5`;
+  shared expert 3712 wide, Q8_0, relu^2, no gate tensor.
+- **Vocab / context**: 131,072 (tekken, `gpt2` pre-tokeniser), EOS 11, BOS 1; training context 1,048,576; the engine
+  serves `--max-context 32768` by default. No MTP / draft block (and no vision tower): `--mtp` and friends are
+  accepted by `c3_serve` and ignored.
+- **Quant types (mixed, kept in their own type — no conversion except Q5_0)**: routed `up_exps` **Q5_0** all 23
+  blocks; `down_exps` Q8_0 in 11 blocks / Q5_0 in 12; `ssm_in` Q5_0; `ssm_out` Q4_K 12 / Q8_0 11; `attn_q` Q5_0 4 /
+  Q8_0 2; `attn_k`, `attn_v` Q8_0; `attn_output` Q5_K; shared expert Q8_0; `token_embd` Q5_0 (host); `output` Q8_0;
+  router, norms, conv F32.
+- **Q5_0 is handled by an exact load-time Q5_0 -> Q5_1 repack** (`m = -16 d`, same q bits: `d q + m = d (q - 16)`
+  exactly in f32), because the engine's kernels read Q5_1, not Q5_0. Verified over all 730,743,552 blocks in the
+  file (max |d| 0.0511, 0 inexact) — cost +9.1 % on those tensors, already in the placement number below.
+- **Split across two cards (KV-head-per-card)**: Mamba heads `[0,32)` / `[32,64)`; Q heads `[0,16)` / `[16,32)`,
+  each card holds the whole KV cache of **its own one KV head** (int8 + f16 scale per 32 values, per position:
+  272 B a position a layer, 1632 B a token a card over the 6 layers = 0.797 GiB a card at 512K); routed FF
+  `[0,928)` / `[928,1856)`; shared FF `[0,1856)` / `[1856,3712)`; vocab `[0,65536)` / `[65536,131072)`.
+  Mamba state 23.0 MiB a card. **All weights resident**: per card 12.084 GiB of weights + KV + state, 3.077 GiB
+  headroom against 15.98 GiB (printed by the loader plan).
+
+## What is not done
+
+- **No MTP / draft** (the file has none) — serve is plain decode (`--mtp`, `--draft-vocab`, `--spec`, `--lookup`,
+  `--conversation-cache-mib`, `--batch` are accepted and ignored). **No vision.**
+- **Prompt path**: dense projections, router logits and the shared expert are prompt GEMMs; the MoE routed experts
+  use a warp-per-row grouped GEMM (device routing tables: histogram -> offsets -> pairs) which is the default for
+  prompt chunks (`FNX_C3_GROUPED=0` turns it off); the decode-style dense GEMV is kept (`FNX_C3_PROMPT=0`).
+  **Attention is still the decode kernel** (no flash-style tile) — it is small at short depth but is what will bound
+  32K/512K; and there is no chunked SSD product form for Mamba-2 (the scan is sequential over the chunk, which is
+  fine at the measured cost).
+- **Long gates not run yet**: NIAH 32K and 512K, the 500+500 GSM8K+MMLU gate at 75 W, the 125 W `perf.py` cells,
+  and the 512K depth decode cell (dense attention cost: 143.5 ms a call at n_kv 524288 for 1 layer, `c3_attn_bench.out`)
+  — all tracked on `t_f168ae43`.
+- **Sampling**: temperature 0 greedy (argmax) and temperature > 0 plain softmax over the vocab with optional
+  top_k; top_p/min_p are not implemented. No chat template in the engine (the harness tokenises and feeds ids).
+- **The engine is a two-card build** (`NCARD == 2` assert in `c3_engine.cu`); the split tables admit 2/4/8 cards
+  mathematically but only the two-card path is built.
+
+## Gates for this model
+
+Component kernels (card 0 under `gpu-lease`; standalone benches beside the kernel headers):
+
+| kernel | bench | gate |
+|---|---|---|
+| Mamba-2 (`c3_mamba.cuh`) | `c3_mamba_bench.hip` | fp64 <= 1.5e-7, 64-token chunk carry 0/131072 differ, T=1 26.6 us a call |
+| attention (`c3_attn.cuh`) | `c3_attn_bench.hip` | KV write bit-exact; fp64 <= 5.8e-7 (T=1..16, n_kv 1/31/32/33/300/4096); checksums stable |
+| MoE (`c3_moe.cuh`) | `c3_moe_bench.hip` | router vs llama.cpp layer-1 dump: probs 1.2e-7, top-6 identical in order, weights 1.4e-7; block vs fp64 1.0e-7 |
+| dense mixed-quant (`c3_dense.cuh`) | `c3_dense_bench.hip` | Q5_1/Q8_0/Q4_K/Q5_K vs fp64 <= 1.8e-7, column slice ok, checksums stable |
+| prompt GEMMs (`c3_prompt.cuh`) | `c3_prompt_bench.hip` | fp64 <= 1.7e-6, vs decode gemv <= 1.7e-6 |
+| grouped MoE (`c3_moe_grouped.cuh`) | `c3_moe_grouped_bench.hip` | vs decode-style <= 1.3e-6, routing tables ok (off[NEXP]=6T, ppos a permutation), stable |
+
+Engine gates (`c3_serve`, both cards under `gpu-lease`):
+
+- **Load**: validates every GGUF key/tensor, prints the placement plan, 38.8 s warm HDD load.
+- **Oracle logits** (llama.cpp `fb64e15` CPU, F16 KV): 6 positions of the short prompt — median KL over llama's
+  top-50 **0.00757** (greedy agreement 5/6; top-64 overlap 57..63/64). NOTE: measured against the oracle's F16 KV
+  while the engine serves INT8 KV; the attribution of the residual to the KV dtype is not verified separately.
+- **Greedy, three oracle prompts**: "The capital of France is" -> the oracle's 8 tokens; the arithmetic prompt
+  -> ` 1161.`; the 4,239-token needle prompt -> ` crimson-heron-4821` (and the same through the prompt GEMM path
+  and the grouped MoE path).
+- **40-item GSM8K sanity** (decoded with the GGUF vocabulary): 19/40, stream md5 `4c22e8470842ef567df69cd5b5d155ff`
+  (most misses are the 256-token budget cutting the chain).
+- **NIAH 4K**: `niah.py --lengths 4096 --depths 50 --max-new 64` -> PASS (`5193-NA`); its default max_new 16 only
+  fits the model's preamble, not the code.
+- **Prompt-path equality**: a 300-token prompt through the prompt path and through repeated decode windows gives
+  the same tokens (both the ungrouped and the grouped MoE paths).
+
+## Measured (caps quoted; every number traces to a receipt beside the plan, `/media/ken/data/scratch/mi-scream-cascade3/ref/`)
+
+Cap: **125 W per card** (the gpu-lease card cap; no lower cap applied in these runs). Binary: `build-gfx900-c3/c3_serve`
+sha256 `99b70511627b0dedaf6c0f0b949bf98c4a6006a05b69797b2b957284a3db2569`, git head `442082b` on `c3/geometry`
+(worktree `/media/ken/data/scratch/mi-scream-c3`). All measured 2026-12-28.
+
+| cell | value | receipt |
+|---|---|---|
+| decode, short context, 8 greedy tokens | 22.4 ms a token = **44.6 tok/s** | `c3_9_async.log` |
+| decode at 4K depth | 24.9 ms a token = **40.2 tok/s** (after grouped MoE default: 41.0) | `c3_9_async.log`, `c3_9_default.log` |
+| prompt read 4K (4,239-token needle) | **31.06 s** = 7.3 ms a token (136 tok/s) | `c3_9_default.log` |
+| prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
+| load from warm page cache | 38.8 s | `c3_serve_smoke.err` |
+| grouped MoE vs decode-style (per block) | x1.20 @T=32, x1.40 @T=64, x1.74 @T=128 | `c3_moe_grouped_bench_v2.out` |
+| stage table, 64-token chunk (before grouped default) | S 127-134 ms, A 23.6-25.0 ms, E 370-374 ms, host-add 7.2 ms, total 530-539 ms | `c3_p300_async_prof.err` |
+
+Not measured / not published: any 32K or 512K prompt, 75 W accuracy, 125 W `perf.py` standard cells (all open on
+`t_f168ae43`).
+
+## Traps specific to this model
+
+- **`attn_q` existing does not classify the block** — the S/A/E split comes from the 52-entry table (`c3_is_ssm`,
+  `c3_is_attn`), 23/6/23 blocks; `--mtp nextn` is not needed (and must not be required).
+- **`A = ssm_a` is already negative** — do not take `-exp` again (the file stores `-exp(A_log)`).
+- **dt is not clamped** (see above) — the HF clamp is a no-op and llama.cpp applies none; adding one is a bug.
+- **KV-head-per-card**: card c owns Q heads 16c..16c+15 **and** KV head c; every Q head on the card attends that
+  one KV head (16 Q a KV head). Its KV cache is int8 + f16 scale per 32 per position; the oracle used F16 KV.
+- **The Q5_0 -> Q5_1 repack must stay value-exact** (`m = -16 d`, compare numerically: ±0 sign differences are
+  not a failure — 4,180 of the sampled values are ±0).
+- **Prompt chunk is 64 tokens** (`C3Engine::PROMPT_CHUNK`); decode windows are 1. If you raise it, resize the
+  workspaces **and** the host partial buffers (`hb`) — both were sized for 16 once and produced an out-of-range
+  error and then an illegal memory access.
+- **The tiled prompt-GEMM body is slow** (4 rows x 16 tokens in shared, ~350 GFLOP/s, no faster than the decode
+  GEMV) — the grouped MoE works only with the warp-per-row body (`k_c3_moe_grow`); do not select the tiled body
+  for real work.
+- **engine/tools/c3_serve.cpp is the bench-harness peer of `sfnx`** (same line protocol: `READY <max_ctx> stop`,
+  `GEN <max_new> [k=v ...] <ids>`, `T <id>`, `DONE <generated> <prompt> <pms> <dms> <finish> 0 0 0`); no chat
+  template, no stop strings, EOS 11 from the GGUF.
+
+## Verifying a claim about this model
+
+| claim | check |
+|---|---|
+| a kernel is unchanged | its standalone bench (above) PASS at T=1..16 |
+| the engine still answers | `c3_serve` GEN on the short prompt (oracle 8 tokens) and the 4K needle (` crimson-heron-4821`) |
+| a prompt-path change | 300-token prompt tokens identical to the decode path (`FNX_C3_PROMPT=0`) |
+| the MoE routing is unchanged | `c3_moe_grouped_bench`: tables ok + agreement <= 1.3e-6 |
+
+## Build and run
+
+```sh
+C3=1 bash build.sh                                   # host-only loader check: build-gfx900-c3/c3_load_check
+bash engine/tools/build-c3-serve.sh                  # build-gfx900-c3/c3_serve (+ c3_oracle_gate)
+build-gfx900-c3/c3_serve --serve --native /media/ken/data/llm/Nemotron-Labs-Cascade-3-30B-A3B-Q4_K_M.gguf \
+  --max-context 32768
+```
+
+Switches: `FNX_C3_PROMPT=0` decode-style GEMVs for prompt chunks; `FNX_C3_GROUPED=0` ungrouped prompt MoE;
+`FNX_C3_PROF=1` prints per-block-kind ms (S/A/E/host-add) per forward call on stderr.
