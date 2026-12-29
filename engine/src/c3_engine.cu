@@ -26,6 +26,7 @@
 #include "c3_mamba.cuh"
 #include "c3_moe.cuh"
 #include "c3_prompt.cuh"
+#include "c3_moe_grouped.cuh"
 #include "gguf.hpp"
 
 namespace fnx {
@@ -125,6 +126,7 @@ struct C3Engine::Impl {
         float* vout = nullptr;        // [1][65536]
         const uint8_t* outW = nullptr;   // [65536][N/32*34] Q8_0
         const float* outNorm = nullptr;  // [N] f32
+        C3MoeG g;                     // grouped prompt MoE workspaces (C3-9)
     };
     Card card[NCD];
     std::vector<float> hb[NCD];   // partial downloads [MAXT][N]
@@ -319,8 +321,8 @@ void C3Engine::load(const std::string& path, int max_ctx) {
         const int v0 = c * vstep, vn = std::min(im.vocab_size, (c + 1) * vstep) - v0;
         cd.outW = up(ow.data + (size_t) v0 * ow.row_bytes(), (size_t) vn * ow.row_bytes());
 
-        // workspaces
-        const size_t t = MAXT;
+        // workspaces (prompt chunk = PROMPT_CHUNK rows; decode windows are 1 row)
+        const size_t t = C3Engine::PROMPT_CHUNK;
         cd.x = (float*) dev_alloc(cd.dev, t * N * 4);
         cd.xn = (float*) dev_alloc(cd.dev, t * N * 4);
         cd.y = (float*) dev_alloc(cd.dev, t * N * 4);
@@ -341,6 +343,16 @@ void C3Engine::load(const std::string& path, int max_ctx) {
         cd.shuout = (float*) dev_alloc(cd.dev, t * C3_MO_SH * 4);
         cd.shout = (float*) dev_alloc(cd.dev, t * N * 4);
         cd.vout = (float*) dev_alloc(cd.dev, (size_t) vstep * 4);
+        {
+            const size_t np = (size_t) C3Engine::PROMPT_CHUNK * TOPK;
+            cd.g.off = (int*) dev_alloc(cd.dev, (NEXP + 1) * 4);
+            cd.g.cursor = (int*) dev_alloc(cd.dev, NEXP * 4);
+            cd.g.ptok = (int*) dev_alloc(cd.dev, np * 4);
+            cd.g.ppos = (int*) dev_alloc(cd.dev, np * 4);
+            cd.g.xp = (float*) dev_alloc(cd.dev, np * N * 4);
+            cd.g.upg = (float*) dev_alloc(cd.dev, np * C3_MO_FF * 4);
+            cd.g.dng = (float*) dev_alloc(cd.dev, np * N * 4);
+        }
     }
     cudaDeviceSynchronize();
     cudaError_t e = cudaGetLastError();
@@ -431,7 +443,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 mws.sh_out = cd.shout;
                 mws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW;
                 mws.expert_dn_stride = L.downExpStride;
-                if (pp) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, 0);
+                if (pp) c3_moe_prompt_grouped(mw, mws, cd.g, cd.xn, cd.y, T, 0);
                 else c3_moe(mw, mws, cd.xn, cd.y, T, 0);
             }
             e = cudaDeviceSynchronize();

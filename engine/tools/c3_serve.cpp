@@ -153,11 +153,11 @@ int main(int argc, char** argv) {
                 }
                 const int n = (int) ids.size();
                 eng.reset();
-                std::vector<float> xh((size_t) fnx::MAXT * fnx::N);
+                std::vector<float> xh((size_t) fnx::C3Engine::PROMPT_CHUNK * fnx::N);
                 const double t0 = now_ms();
                 int pos = 0, lastT = 0;
-                for (; pos < n; pos += fnx::MAXT) {
-                    lastT = std::min(fnx::MAXT, n - pos);
+                for (; pos < n; pos += fnx::C3Engine::PROMPT_CHUNK) {
+                    lastT = std::min(fnx::C3Engine::PROMPT_CHUNK, n - pos);
                     eng.embed(&ids[(size_t) pos], lastT, xh.data());
                     eng.forward(xh.data(), pos, lastT);
                 }

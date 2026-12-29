@@ -1,0 +1,148 @@
+// c3_moe_grouped.cuh — the grouped MoE expert prompt GEMM for the Cascade-3 path (FNX_C3, C3-9 item 3).
+//
+// On a prompt chunk of T tokens each token picks TOPK experts; instead of reading an expert's weights once per
+// (token, expert) pair, the pairs are bucketed by expert on the device (histogram -> offsets -> pairs; atomic
+// scatter inside one block, order inside a bucket does not matter because every pair's output is independent) and
+// then one prompt GEMM per expert runs over all its pairs (weights read once per expert per chunk).
+// Per-pair buffers: xp[np][N] = x rows gathered by ptok; upg[np][C3_MO_FF] (relu2); dng[np][N]; the final sum is
+// back in slot order through ppos[t*TOPK + s] (deterministic).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include <cuda_runtime.h>
+
+#include "c3_prompt.cuh"   // c3_pgemm, c3_wval; pulls c3_moe.cuh
+
+namespace fnx {
+
+// routing tables from sel[T][TOPK] (device): off[NEXP+1] bucket starts, ptok[pos] token of pair pos, ppos[p] the
+// bucket position of pair p = t*TOPK + s; cursor[NEXP] scratch. One block, 128 threads (NEXP).
+__global__ void __launch_bounds__(128) k_c3_route_tables(const int* __restrict__ sel, int T, int* __restrict__ off,
+                                                          int* __restrict__ cursor, int* __restrict__ ptok,
+                                                          int* __restrict__ ppos) {
+    const int tid = (int) threadIdx.x;
+    const int np = T * TOPK;
+    if (tid < NEXP) cursor[tid] = 0;
+    __syncthreads();
+    for (int p = tid; p < np; p += 128) atomicAdd(&cursor[sel[p]], 1);
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int e = 0; e < NEXP; ++e) {
+            off[e] = acc;
+            const int c = cursor[e];
+            cursor[e] = acc;
+            acc += c;
+        }
+        off[NEXP] = acc;
+    }
+    __syncthreads();
+    for (int p = tid; p < np; p += 128) {
+        const int e = sel[p];
+        const int pos = atomicAdd(&cursor[e], 1);
+        ptok[pos] = p / TOPK;
+        ppos[p] = pos;
+    }
+}
+
+// gather the x rows of the pairs: xp[pos][i] = x[ptok[pos]][i]; grid (np, ceil(n/256)), block 256
+__global__ void __launch_bounds__(256) k_c3_gather_rows(const float* __restrict__ x, const int* __restrict__ ptok,
+                                                         float* __restrict__ xp, int n) {
+    const int pos = (int) blockIdx.x, i = (int) blockIdx.y * 256 + (int) threadIdx.x;
+    if (i < n) xp[(size_t) pos * n + i] = x[(size_t) ptok[pos] * n + i];
+}
+
+// grouped expert prompt GEMM: for expert e = blockIdx.y over its bucket [off[e], off[e+1)), a 4-row tile
+// (blockIdx.x) against up to 16 pairs a pass, k-step 32 values in padded shared (the c3_pgemm body).
+// W is expert-major [NEXP][n_out rows][row_stride]; y[pos][n_out] (pos = bucket position).
+template <int TY>
+__global__ void __launch_bounds__(64) k_c3_moe_pgemm(const uint8_t* __restrict__ W, size_t exp_stride, size_t row_stride,
+                                                     const int* __restrict__ off, const float* __restrict__ xp,
+                                                     float* __restrict__ y, int n_out, int n_in) {
+    __shared__ float xs[32][17];
+    __shared__ float ws[4][33];
+    const int e = (int) blockIdx.y;
+    const int p0 = off[e], p1 = off[e + 1];
+    if (p0 >= p1) return;
+    const int r0 = (int) blockIdx.x * 4;
+    const int tid = (int) threadIdx.x;
+    const int r = tid >> 4, t = tid & 15;
+    const int nb = n_in / 32;
+    const uint8_t* We = W + (size_t) e * exp_stride;
+    for (int p = p0; p < p1; p += 16) {
+        const int m = p1 - p < 16 ? p1 - p : 16;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int idx = tid + i * 64;
+                const int tt = idx >> 5, kk = idx & 31;
+                xs[kk][tt] = (tt < m) ? xp[(size_t) (p + tt) * n_in + (size_t) b * 32 + kk] : 0.0f;
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int idx = tid + i * 64;
+                const int rr = idx >> 5, kk = idx & 31;
+                const int gr = r0 + rr;
+                ws[rr][kk] = (gr < n_out) ? c3_wval<TY>(We + (size_t) gr * row_stride, b, kk) : 0.0f;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int kk = 0; kk < 32; ++kk) acc += ws[r][kk] * xs[kk][t];
+            __syncthreads();
+        }
+        if (r0 + r < n_out && t < m) y[(size_t) (p + t) * n_out + (r0 + r)] = acc;
+    }
+}
+
+// y[t][n] = shared[t][n] + sum_s wt[t*TOPK+s] * dng[ppos[t*TOPK+s]][n]   (slot order: deterministic)
+__global__ void __launch_bounds__(256) k_c3_moe_sum_ppos(const float* __restrict__ wt, const float* __restrict__ dng,
+                                                          const float* __restrict__ sh, const int* __restrict__ ppos,
+                                                          float* __restrict__ y, int T) {
+    const int n = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (n >= N || t >= T) return;
+    float acc = sh[(size_t) t * N + n];
+    for (int s = 0; s < TOPK; ++s) acc += wt[t * TOPK + s] * dng[(size_t) ppos[t * TOPK + s] * N + n];
+    y[(size_t) t * N + n] = acc;
+}
+
+// device workspaces of the grouped prompt path (np = T * TOPK pairs)
+struct C3MoeG {
+    int* off = nullptr;      // [NEXP + 1]
+    int* cursor = nullptr;   // [NEXP]
+    int* ptok = nullptr;     // [np]
+    int* ppos = nullptr;     // [np]
+    float* xp = nullptr;     // [np][N]
+    float* upg = nullptr;    // [np][C3_MO_FF]
+    float* dng = nullptr;    // [np][N]
+};
+
+// grouped MoE block for a prompt chunk of T tokens: router (pgemm<F32>) -> topk -> tables -> gather -> grouped up
+// (Q5_1) -> relu2 -> grouped down (Q8_0 or Q5_1) + shared expert (pgemm<Q8_0>) -> slot-order sum
+inline void c3_moe_prompt_grouped(const C3MoeW& w, const C3MoeWs& ws, const C3MoeG& g, const float* x, float* y,
+                                  int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    const int np = T * TOPK;
+    c3_pgemm(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, st);
+    k_c3_router_topk<<<(unsigned) T, 128, 0, s>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, T);
+    k_c3_route_tables<<<1, 128, 0, s>>>(ws.sel, T, g.off, g.cursor, g.ptok, g.ppos);
+    k_c3_gather_rows<<<dim3((unsigned) np, (N + 255) / 256), 256, 0, s>>>(x, g.ptok, g.xp, N);
+    k_c3_moe_pgemm<T_Q5_1><<<dim3(C3_MO_FF / 4, NEXP), 64, 0, s>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp,
+                                                                    g.upg, C3_MO_FF, N);
+    k_c3_relu2<<<(unsigned) (((size_t) np * C3_MO_FF + 255) / 256), 256, 0, s>>>(g.upg, (size_t) np * C3_MO_FF);
+    if (w.down_type == T_Q8_0)
+        k_c3_moe_pgemm<T_Q8_0><<<dim3(N / 4, NEXP), 64, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
+                                                                g.dng, N, C3_MO_FF);
+    else
+        k_c3_moe_pgemm<T_Q5_1><<<dim3(N / 4, NEXP), 64, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
+                                                                g.dng, N, C3_MO_FF);
+    c3_pgemm(T_Q8_0, w.sh_up, (size_t) N / 32 * 34, C3_MO_SH, N, x, ws.sh_up_out, T, st);
+    k_c3_relu2<<<(unsigned) (((size_t) T * C3_MO_SH + 255) / 256), 256, 0, s>>>(ws.sh_up_out, (size_t) T * C3_MO_SH);
+    c3_pgemm(T_Q8_0, w.sh_down, (size_t) C3_MO_SH / 32 * 34, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, st);
+    k_c3_moe_sum_ppos<<<dim3((N + 255) / 256, (unsigned) T), 256, 0, s>>>(ws.wt, g.dng, ws.sh_out, g.ppos, y, T);
+}
+
+}  // namespace fnx

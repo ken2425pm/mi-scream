@@ -11,6 +11,8 @@ namespace fnx {
 
 class C3Engine {
 public:
+    static constexpr int PROMPT_CHUNK = 64;   // tokens per prompt window (C3-9: chunked prefill; decode windows are 1)
+
     C3Engine();
     ~C3Engine();
     C3Engine(const C3Engine&) = delete;

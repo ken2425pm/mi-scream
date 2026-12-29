@@ -1,0 +1,150 @@
+// c3_moe_grouped_bench.hip — the grouped MoE expert prompt GEMM (C3-9 item 3) on real blk.1 card-0 weights:
+// c3_moe_prompt_grouped vs the decode-style c3_moe (per token, per slot gemvs), T = 8..128: agreement (normwise),
+// checksums (bit-stable), the routing-table sanity (offsets sum, ppos permutation) and the timing.
+//   bash engine/tools/build-c3-moe-grouped-bench.sh
+//   ./c3_moe_grouped_bench ref/c3_moe_weights.bin [iters]
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "c3_moe_grouped.cuh"
+
+using namespace fnx;
+
+static uint64_t fnv(const float* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    const unsigned char* b = (const unsigned char*) p;
+    for (size_t i = 0; i < n * 4; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+struct Rng {
+    uint64_t s = 0x5EED5EEDC3C3C3C3ull;
+    uint64_t next() { s += 0x9E3779B97F4A7C15ull; uint64_t z = s; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return z ^ (z >> 31); }
+    float gauss() { float a = 0; for (int i = 0; i < 4; ++i) a += (float) ((next() >> 40) * (1.0 / 16777216.0)); return (a - 2.0f) * 0.8f; }
+};
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+    std::fprintf(stderr, "c3_moe_grouped_bench: %s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); std::exit(1); } } while (0)
+
+static double nrm_rel(const std::vector<float>& a, const std::vector<float>& b) {
+    double worst = 0, nrm = 0;
+    for (size_t i = 0; i < b.size(); ++i) {
+        worst = std::fmax(worst, std::fabs((double) a[i] - (double) b[i]));
+        nrm = std::fmax(nrm, std::fabs((double) b[i]));
+    }
+    return worst / std::fmax(nrm, 1e-30);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { std::fprintf(stderr, "usage: %s ref/c3_moe_weights.bin [iters]\n", argv[0]); return 2; }
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 10;
+    const int TMAX = 128;
+    bool pass = true;
+    Rng rng;
+
+    const size_t n_up = (size_t) NEXP * C3_MO_FF * C3_MO_UP_ROW, n_dn = (size_t) NEXP * N * C3_MO_DN_ROW;
+    const size_t n_shu = (size_t) C3_MO_SH * C3_MO_SHUP_ROW, n_shd = (size_t) N * C3_MO_SHDN_ROW;
+    std::vector<float> router((size_t) NEXP * N), bias((size_t) NEXP);
+    std::vector<uint8_t> up(n_up), dn(n_dn), shu(n_shu), shd(n_shd);
+    {
+        std::FILE* f = std::fopen(argv[1], "rb");
+        if (!f) { std::fprintf(stderr, "cannot open %s\n", argv[1]); return 2; }
+        auto rd = [&](void* p, size_t n) { if (std::fread(p, 1, n, f) != n) { std::fprintf(stderr, "short weights\n"); std::exit(2); } };
+        rd(router.data(), router.size() * 4);
+        rd(bias.data(), bias.size() * 4);
+        rd(up.data(), up.size());
+        rd(dn.data(), dn.size());
+        rd(shu.data(), shu.size());
+        rd(shd.data(), shd.size());
+        std::fclose(f);
+    }
+    float *d_router, *d_bias, *d_log, *d_pr, *d_wt, *d_upo, *d_dno, *d_shuo, *d_sho, *d_x, *d_y1, *d_y2;
+    int* d_sel;
+    uint8_t *d_up, *d_dn, *d_shu, *d_shd;
+    CK(cudaMalloc(&d_router, router.size() * 4)); CK(cudaMemcpy(d_router, router.data(), router.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_bias, bias.size() * 4)); CK(cudaMemcpy(d_bias, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_up, n_up)); CK(cudaMemcpy(d_up, up.data(), n_up, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_dn, n_dn)); CK(cudaMemcpy(d_dn, dn.data(), n_dn, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_shu, n_shu)); CK(cudaMemcpy(d_shu, shu.data(), n_shu, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_shd, n_shd)); CK(cudaMemcpy(d_shd, shd.data(), n_shd, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_x, (size_t) TMAX * N * 4));
+    CK(cudaMalloc(&d_y1, (size_t) TMAX * N * 4));
+    CK(cudaMalloc(&d_y2, (size_t) TMAX * N * 4));
+    CK(cudaMalloc(&d_log, (size_t) TMAX * NEXP * 4));
+    CK(cudaMalloc(&d_pr, (size_t) TMAX * NEXP * 4));
+    CK(cudaMalloc(&d_sel, (size_t) TMAX * TOPK * 4));
+    CK(cudaMalloc(&d_wt, (size_t) TMAX * TOPK * 4));
+    CK(cudaMalloc(&d_upo, (size_t) TOPK * TMAX * C3_MO_FF * 4));
+    CK(cudaMalloc(&d_dno, (size_t) TOPK * TMAX * N * 4));
+    CK(cudaMalloc(&d_shuo, (size_t) TMAX * C3_MO_SH * 4));
+    CK(cudaMalloc(&d_sho, (size_t) TMAX * N * 4));
+    C3MoeW w;
+    w.router = d_router; w.bias = d_bias; w.up = d_up; w.down = d_dn; w.down_type = T_Q8_0; w.down_row_bytes = C3_MO_DN_ROW;
+    w.sh_up = d_shu; w.sh_down = d_shd;
+    C3MoeWs ws;
+    ws.logits = d_log; ws.probs = d_pr; ws.sel = d_sel; ws.wt = d_wt; ws.up_out = d_upo; ws.dn_out = d_dno;
+    ws.sh_up_out = d_shuo; ws.sh_out = d_sho;
+    ws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW;
+    ws.expert_dn_stride = (size_t) N * C3_MO_DN_ROW;
+    C3MoeG g;
+    {
+        const size_t np = (size_t) TMAX * TOPK;
+        int *d_off, *d_cur, *d_ptk, *d_pps; float *d_xp, *d_upg, *d_dng;
+        CK(cudaMalloc(&d_off, (NEXP + 1) * 4)); CK(cudaMalloc(&d_cur, NEXP * 4));
+        CK(cudaMalloc(&d_ptk, np * 4)); CK(cudaMalloc(&d_pps, np * 4));
+        CK(cudaMalloc(&d_xp, np * N * 4)); CK(cudaMalloc(&d_upg, np * C3_MO_FF * 4)); CK(cudaMalloc(&d_dng, np * N * 4));
+        g.off = d_off; g.cursor = d_cur; g.ptok = d_ptk; g.ppos = d_pps; g.xp = d_xp; g.upg = d_upg; g.dng = d_dng;
+    }
+    std::vector<float> hX((size_t) TMAX * N);
+    for (auto& v : hX) v = rng.gauss();
+    CK(cudaMemcpy(d_x, hX.data(), hX.size() * 4, cudaMemcpyHostToDevice));
+
+    for (int T : {8, 16, 32, 64, 128}) {
+        c3_moe(w, ws, d_x, d_y1, T, 0);
+        CK(cudaDeviceSynchronize());
+        c3_moe_prompt_grouped(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y1((size_t) T * N), y2((size_t) T * N);
+        CK(cudaMemcpy(y1.data(), d_y1, y1.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(y2.data(), d_y2, y2.size() * 4, cudaMemcpyDeviceToHost));
+        const double diff = nrm_rel(y2, y1);
+        // routing table sanity: offsets sum to 6T, ppos a permutation
+        std::vector<int> off((size_t) NEXP + 1), ppos((size_t) T * TOPK);
+        CK(cudaMemcpy(off.data(), g.off, off.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ppos.data(), g.ppos, ppos.size() * 4, cudaMemcpyDeviceToHost));
+        bool perm = off[NEXP] == T * TOPK;
+        std::vector<char> seen((size_t) T * TOPK, 0);
+        for (int p = 0; p < T * TOPK && perm; ++p) { if (ppos[(size_t) p] < 0 || ppos[(size_t) p] >= T * TOPK || seen[(size_t) ppos[(size_t) p]]) perm = false; else seen[(size_t) ppos[(size_t) p]] = 1; }
+        for (int e = 0; e <= NEXP && perm; ++e) if (off[(size_t) e] < 0 || off[(size_t) e] > T * TOPK) perm = false;
+        // stability of the grouped path
+        c3_moe_prompt_grouped(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y3((size_t) T * N);
+        CK(cudaMemcpy(y3.data(), d_y2, y3.size() * 4, cudaMemcpyDeviceToHost));
+        const bool stable = fnv(y2.data(), y2.size()) == fnv(y3.data(), y3.size());
+        if (diff > 2e-5 || !perm || !stable) pass = false;
+        // timings
+        auto time_it = [&](int which, int it) {
+            cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+            CK(cudaEventRecord(e0));
+            for (int i = 0; i < it; ++i) {
+                if (which == 0) c3_moe(w, ws, d_x, d_y1, T, 0);
+                else c3_moe_prompt_grouped(w, ws, g, d_x, d_y2, T, 0);
+            }
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+            CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+            return ms * 1000.0 / it;
+        };
+        const int it = T >= 64 ? (iters / 2 + 1) : iters;
+        const double td = time_it(0, it), tg = time_it(1, it);
+        std::printf("T=%3d  grouped-vs-decode %.2e  tables %s  chk %016llx stable %d | decode %8.1f us  grouped %8.1f us  x%.2f\n",
+                    T, diff, perm ? "ok" : "BAD", (unsigned long long) fnv(y2.data(), y2.size()), (int) stable, td, tg, td / tg);
+    }
+    std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
