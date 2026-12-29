@@ -85,6 +85,7 @@ struct C3Engine::Impl {
     int max_ctx = 32768;
     float eps = 1e-5f;
     bool use_prompt = true;   // C3-9 prompt GEMMs for chunks T > 1 (FNX_C3_PROMPT=0 forces the decode path)
+    bool use_grouped = false; // C3-9 grouped MoE expert prompt GEMM (FNX_C3_GROUPED=1; bench: slower than decode below T=128)
     int eos = 11;
     int vocab_size = 131072;
     std::unique_ptr<Gguf> g;                 // keeps the mapping alive (token_embd stays host-side)
@@ -149,6 +150,7 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     c3_print_plan(plan, stderr);
     im.eps = (float) g.f(std::string("nemotron_h_moe.") + "attention.layer_norm_rms_epsilon");
     { const char* e_ = std::getenv("FNX_C3_PROMPT"); im.use_prompt = !(e_ && e_[0] == '0' && e_[1] == 0); }
+    { const char* e_ = std::getenv("FNX_C3_GROUPED"); im.use_grouped = (e_ && e_[0] == '1'); }
     im.eos = g.has("tokenizer.ggml.eos_token_id") ? (int) g.i("tokenizer.ggml.eos_token_id") : 11;
     im.tok_embd = g.t("token_embd.weight").data;
     im.vocab_size = (int) g.t("token_embd.weight").ne[1];
@@ -391,7 +393,7 @@ void C3Engine::embed(const int* ids, int T, float* xh) const {
 
 void C3Engine::forward(float* xh, int pos0, int T) {
     Impl& im = *p_;
-    if (T <= 0 || T > MAXT) throw std::runtime_error("c3 engine: forward T out of range");
+    if (T <= 0 || T > C3Engine::PROMPT_CHUNK) throw std::runtime_error("c3 engine: forward T out of range");
     if (pos0 < 0 || pos0 + T > im.max_ctx) throw std::runtime_error("c3 engine: position past max_ctx");
     const bool pp = im.use_prompt && T > 1;   // C3-9 prompt GEMMs (dense projections, router logits, shared expert)
     for (int l = 0; l < NL; ++l) {
@@ -443,7 +445,8 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 mws.sh_out = cd.shout;
                 mws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW;
                 mws.expert_dn_stride = L.downExpStride;
-                if (pp) c3_moe_prompt_grouped(mw, mws, cd.g, cd.xn, cd.y, T, 0);
+                if (pp && im.use_grouped) c3_moe_prompt_grouped(mw, mws, cd.g, cd.xn, cd.y, T, 0);
+                else if (pp) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, 0);
                 else c3_moe(mw, mws, cd.xn, cd.y, T, 0);
             }
             e = cudaDeviceSynchronize();
