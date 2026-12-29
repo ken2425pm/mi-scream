@@ -51,11 +51,14 @@
 - **Prompt path**: dense projections, router logits and the shared expert are prompt GEMMs; the MoE routed experts
   use a warp-per-row grouped GEMM (device routing tables: histogram -> offsets -> pairs) which is the default for
   prompt chunks (`FNX_C3_GROUPED=0` turns it off); the decode-style dense GEMV is kept (`FNX_C3_PROMPT=0`).
-  **Attention** is the v2 split-K decode kernel (no flash-style prompt tile): at 32K it is ~4 % of a prompt chunk and
-  the 32K prompt read is 113.6 tok/s; a 512K prompt read is still hours (per-token attention at 512K depth:
-  6 layers x 12.4 ms = 74 ms/token from the bench, so a 512K depth decode is affordable, the 512K prompt is not).
-  There is no chunked SSD product form for Mamba-2 (the scan is sequential over the chunk, which is fine at the
-  measured cost).
+  **Attention** is the v2 split-K decode kernel (no query-tiled flash prompt kernel): 5.4 % (300 tok) -> 7.4 % (4k)
+  -> 13.8 % (16k) of prompt time per token, 24 -> 111 ms per 64-token chunk across 16k; every query row re-scans
+  the keys (~12 GB/s effective). A query-tiled kernel is the remaining prompt win. A 512K prompt read is still
+  hours (per-token attention at 512K depth: 6 layers x 12.4 ms = 74 ms/token from the bench, so a 512K depth
+  decode is affordable, the 512K prompt is not).
+  The Mamba-2 scan stays sequential over the chunk (7.0 us a token a layer = ~0.16 ms/token, ~8 % of the S stage;
+  a chunked SSD product form is not warranted). The dense prompt GEMMs use a 16-token tile (4 weight reads per
+  64-token chunk) — the obvious S-stage win is a 32/64-token tile.
 - **Gates not run**: NIAH 512K and the 512K depth decode cell (a 512K prompt read is hours; the depth kernel itself
   is 12.4 ms a call at n_kv 524288), and the 500+500 GSM8K+MMLU gate at 75 W (the cap needs root) — tracked on
   `t_f168ae43`. NIAH 4K, 32K, the 125 W `perf.py` cells and the prefill ladder are measured.
@@ -117,6 +120,8 @@ sha256 `99b70511627b0dedaf6c0f0b949bf98c4a6006a05b69797b2b957284a3db2569`, git h
 | prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
 | load from warm page cache | 38.8 s | `c3_serve_smoke.err` |
 | grouped MoE vs decode-style (per block) | x1.20 @T=32, x1.40 @T=64, x1.74 @T=128 | `c3_moe_grouped_bench_v2.out` |
+| stage table, prompt 64-token chunk (default build: prompt GEMMs, grouped MoE, attention v2, async) | per token: 300 tok 7.24 ms (S 2.07 / A 0.39 / E 4.66 / add 0.12); 4k 7.31 (S 2.03 / A 0.54 / E 4.62); 16k 7.85 (S 2.04 / A 1.08 / E 4.60 / add 1.7 %); 16k prompt 133.0 s = 127.5 tok/s; attention per chunk 24 -> 111 ms across 16k (MoE and Mamba flat) | `c3_prof_{300,4k,16k}.err` |
+| decode T=1, greedy (prof on) | 15.5 ms/token at 300 ctx; 15.9 at 4k; 18.1 at 16k (S ~4.8-4.9, A 1.5->3.6, E 9.0-9.5) | `c3_prof_{300,4k,16k}.err` |
 | stage table, 64-token chunk (before grouped default) | S 127-134 ms, A 23.6-25.0 ms, E 370-374 ms, host-add 7.2 ms, total 530-539 ms | `c3_p300_async_prof.err` |
 
 Not measured / not published: 500+500 GSM8K+MMLU at 75 W (the 75 W cap needs root; not run), any 512K prompt or
