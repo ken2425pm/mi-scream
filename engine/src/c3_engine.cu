@@ -116,6 +116,7 @@ struct C3Engine::Impl {
     };
     struct Card {
         int dev = 0;
+        cudaStream_t st = nullptr;   // this card's stream (both cards run their block concurrently)
         L l[NL];
         // workspaces (MAXT rows)
         float *x = nullptr, *xn = nullptr, *y = nullptr;
@@ -130,7 +131,13 @@ struct C3Engine::Impl {
         C3MoeG g;                     // grouped prompt MoE workspaces (C3-9)
     };
     Card card[NCD];
-    std::vector<float> hb[NCD];   // partial downloads [MAXT][N]
+    std::vector<float> hb[NCD];   // partial downloads [MAXT][N] (unused in the async path)
+    float* hx = nullptr;          // pinned host staging: x upload [PROMPT_CHUNK][N]
+    float* hy[NCD] = {nullptr, nullptr};   // pinned host staging: partial downloads [PROMPT_CHUNK][N]
+    bool prof = false;            // FNX_C3_PROF=1: per-block-kind ms on stderr
+    double prof_ms[4] = {0, 0, 0, 0};   // S, A, E, host ring add
+    long prof_n[4] = {0, 0, 0, 0};
+    int prof_T = 0, prof_pos0 = 0;
 };
 
 C3Engine::C3Engine() : p_(new Impl) {}
@@ -151,15 +158,31 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     im.eps = (float) g.f(std::string("nemotron_h_moe.") + "attention.layer_norm_rms_epsilon");
     { const char* e_ = std::getenv("FNX_C3_PROMPT"); im.use_prompt = !(e_ && e_[0] == '0' && e_[1] == 0); }
     { const char* e_ = std::getenv("FNX_C3_GROUPED"); im.use_grouped = (e_ && e_[0] == '1'); }
+    { const char* e_ = std::getenv("FNX_C3_PROF"); im.prof = (e_ && e_[0] == '1'); }
     im.eos = g.has("tokenizer.ggml.eos_token_id") ? (int) g.i("tokenizer.ggml.eos_token_id") : 11;
     im.tok_embd = g.t("token_embd.weight").data;
     im.vocab_size = (int) g.t("token_embd.weight").ne[1];
 
     auto now = [] { return std::chrono::steady_clock::now(); };
     const auto t0 = now();
+    {
+        const size_t nb = (size_t) C3Engine::PROMPT_CHUNK * N * 4;
+        cudaError_t e = cudaHostAlloc((void**) &im.hx, nb, cudaHostAllocPortable);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("pinned hx", e));
+        for (int c = 0; c < NCD; ++c) {
+            e = cudaHostAlloc((void**) &im.hy[c], nb, cudaHostAllocPortable);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("pinned hy", e));
+        }
+    }
     for (int c = 0; c < NCD; ++c) {
         Impl::Card& cd = im.card[c];
         cd.dev = c;
+        {
+            cudaError_t e = cudaSetDevice(cd.dev);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("setdevice", e));
+            e = cudaStreamCreate(&cd.st);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("stream create", e));
+        }
         im.hb[c].assign((size_t) C3Engine::PROMPT_CHUNK * N, 0.0f);   // [T][N] partial downloads (chunk-sized)
         auto up = [&](const void* src, size_t bytes) -> const uint8_t* { return dev_copy(cd.dev, src, bytes); };
         auto f32s = [&](const float* src, int off, int count) -> const float* {
@@ -391,39 +414,54 @@ void C3Engine::embed(const int* ids, int T, float* xh) const {
     }
 }
 
+namespace {
+double c3_now_ms() {
+    return (double) std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count() / 1000.0;
+}
+}  // namespace
+
 void C3Engine::forward(float* xh, int pos0, int T) {
     Impl& im = *p_;
     if (T <= 0 || T > C3Engine::PROMPT_CHUNK) throw std::runtime_error("c3 engine: forward T out of range");
     if (pos0 < 0 || pos0 + T > im.max_ctx) throw std::runtime_error("c3 engine: position past max_ctx");
     const bool pp = im.use_prompt && T > 1;   // C3-9 prompt GEMMs (dense projections, router logits, shared expert)
+    const size_t nbytes = (size_t) T * N * 4;
+    const size_t n = (size_t) T * N;
+    if (im.prof) { im.prof_T = T; im.prof_pos0 = pos0; }
     for (int l = 0; l < NL; ++l) {
+        std::memcpy(im.hx, xh, nbytes);   // pinned staging for the upload
+        const int kind = c3_is_ssm(l) ? 0 : (c3_is_attn(l) ? 1 : 2);
+        const double t0 = im.prof ? c3_now_ms() : 0.0;
+        // enqueue both cards (each on its own stream), then sync once: the cards work concurrently
         for (int c = 0; c < NCD; ++c) {
             Impl::Card& cd = im.card[c];
             const Impl::L& L = cd.l[l];
             cudaSetDevice(cd.dev);
-            cudaError_t e = cudaMemcpy(cd.x, xh, (size_t) T * N * 4, cudaMemcpyHostToDevice);
+            cudaStream_t s = cd.st;
+            cudaError_t e = cudaMemcpyAsync(cd.x, im.hx, nbytes, cudaMemcpyHostToDevice, s);
             if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
-            c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, 0);
-            if (c3_is_ssm(l)) {
-                if (pp) c3_pgemm(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0);
-                else c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0);
+            c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
+            if (kind == 0) {
+                if (pp) c3_pgemm(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, s);
+                else c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, s);
                 c3_mamba(cd.U, L.convw, L.convb, L.ssmA, L.ssmD, L.ssmDtb, L.ssmNorm, L.S, L.CS, cd.xbc, cd.ypre,
-                         cd.mo, T, im.eps, 0);
-                if (pp) c3_pgemm(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, 0);
-                else c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, 0);
-            } else if (c3_is_attn(l)) {
+                         cd.mo, T, im.eps, s);
+                if (pp) c3_pgemm(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, s);
+                else c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, s);
+            } else if (kind == 1) {
                 if (pp) {
-                    c3_pgemm(L.attnQType, L.attnQ, L.attnQRow, 2048, N, cd.xn, cd.q, T, 0);
-                    c3_pgemm(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 128, N, cd.xn, cd.kf, T, 0);
-                    c3_pgemm(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 128, N, cd.xn, cd.vf, T, 0);
+                    c3_pgemm(L.attnQType, L.attnQ, L.attnQRow, 2048, N, cd.xn, cd.q, T, s);
+                    c3_pgemm(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 128, N, cd.xn, cd.kf, T, s);
+                    c3_pgemm(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 128, N, cd.xn, cd.vf, T, s);
                 } else {
-                    c3_dense_gemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q, T, 0);
-                    c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, 0);
-                    c3_dense_gemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf, T, 0);
+                    c3_dense_gemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q, T, s);
+                    c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, s);
+                    c3_dense_gemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf, T, s);
                 }
-                c3_attn(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.ao, pos0, T, 0);
-                if (pp) c3_pgemm(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, 0);
-                else c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, 0);
+                c3_attn(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.ao, pos0, T, s);
+                if (pp) c3_pgemm(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, s);
+                else c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, s);
             } else {
                 C3MoeW mw;
                 mw.router = L.gateInp;
@@ -445,19 +483,35 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 mws.sh_out = cd.shout;
                 mws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW;
                 mws.expert_dn_stride = L.downExpStride;
-                if (pp && im.use_grouped) c3_moe_prompt_grouped(mw, mws, cd.g, cd.xn, cd.y, T, 0);
-                else if (pp) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, 0);
-                else c3_moe(mw, mws, cd.xn, cd.y, T, 0);
+                if (pp && im.use_grouped) c3_moe_prompt_grouped(mw, mws, cd.g, cd.xn, cd.y, T, s);
+                else if (pp) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, s);
+                else c3_moe(mw, mws, cd.xn, cd.y, T, s);
             }
-            e = cudaDeviceSynchronize();
-            if (e != cudaSuccess) throw std::runtime_error(dev_err("block sync", e));
-            e = cudaMemcpy(im.hb[c].data(), cd.y, (size_t) T * N * 4, cudaMemcpyDeviceToHost);
+            e = cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
             if (e != cudaSuccess) throw std::runtime_error(dev_err("y download", e));
         }
-        const float* p0 = im.hb[0].data();
-        const float* p1 = im.hb[1].data();
-        const size_t n = (size_t) T * N;
+        for (int c = 0; c < NCD; ++c) {
+            cudaSetDevice(im.card[c].dev);
+            cudaError_t e = cudaStreamSynchronize(im.card[c].st);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("block sync", e));
+        }
+        const double t1 = im.prof ? c3_now_ms() : 0.0;
+        const float* p0 = im.hy[0];
+        const float* p1 = im.hy[1];
         for (size_t i = 0; i < n; ++i) xh[i] += p0[i] + p1[i];
+        if (im.prof) {
+            im.prof_ms[kind] += t1 - t0;
+            im.prof_n[kind] += 1;
+            im.prof_ms[3] += c3_now_ms() - t1;
+            im.prof_n[3] += 1;
+        }
+    }
+    if (im.prof) {
+        std::fprintf(stderr, "c3 prof: T=%2d pos0=%5d  S %.1f ms x%ld  A %.1f ms x%ld  E %.1f ms x%ld  host-add %.2f ms x%ld  total %.1f ms\n",
+                     im.prof_T, im.prof_pos0, im.prof_ms[0], im.prof_n[0], im.prof_ms[1], im.prof_n[1],
+                     im.prof_ms[2], im.prof_n[2], im.prof_ms[3], im.prof_n[3],
+                     im.prof_ms[0] + im.prof_ms[1] + im.prof_ms[2] + im.prof_ms[3]);
+        for (int i = 0; i < 4; ++i) { im.prof_ms[i] = 0; im.prof_n[i] = 0; }
     }
 }
 
