@@ -86,6 +86,8 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
   (most misses are the 256-token budget cutting the chain).
 - **NIAH 4K**: `niah.py --lengths 4096 --depths 50 --max-new 64` -> PASS (`5193-NA`); its default max_new 16 only
   fits the model's preamble, not the code.
+- **NIAH 32K**: `niah.py --lengths 32768 --depths 50 --max-new 64` -> PASS (`6690-RK`); prompt 32,830 tokens read
+  in 300.8 s = 109.2 tok/s, decode 504 ms for 7 tokens at 32K depth.
 - **Prompt-path equality**: a 300-token prompt through the prompt path and through repeated decode windows gives
   the same tokens (both the ungrouped and the grouped MoE paths).
 
@@ -97,16 +99,21 @@ sha256 `99b70511627b0dedaf6c0f0b949bf98c4a6006a05b69797b2b957284a3db2569`, git h
 
 | cell | value | receipt |
 |---|---|---|
-| decode, short context, 8 greedy tokens | 22.4 ms a token = **44.6 tok/s** | `c3_9_async.log` |
-| decode at 4K depth | 24.9 ms a token = **40.2 tok/s** (after grouped MoE default: 41.0) | `c3_9_async.log`, `c3_9_default.log` |
+| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **46.50 tok/s** per-prompt mean (pooled median 46.80, n=15) | `c3_perf_125w.out` |
+| decode, short context, 8 greedy tokens | 22.4 ms a token = 44.6 tok/s | `c3_9_async.log` |
+| decode at 4K depth | 24.9 ms a token = 40.2 tok/s (41.0 with grouped MoE default) | `c3_9_async.log`, `c3_9_default.log` |
+| decode at 32K depth (NIAH answer) | 13.9 tok/s (504 ms / 7 tokens) | `c3_niah32k.out` |
 | prompt read 4K (4,239-token needle) | **31.06 s** = 7.3 ms a token (136 tok/s) | `c3_9_default.log` |
+| prompt read 32K (NIAH prose, 32,830 tok) | 300.8 s = **109.2 tok/s** | `c3_niah32k.out` |
+| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 129.2 / 136.5 / 134.2 tok/s | `c3_perf_125w.out` |
 | prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
 | load from warm page cache | 38.8 s | `c3_serve_smoke.err` |
 | grouped MoE vs decode-style (per block) | x1.20 @T=32, x1.40 @T=64, x1.74 @T=128 | `c3_moe_grouped_bench_v2.out` |
 | stage table, 64-token chunk (before grouped default) | S 127-134 ms, A 23.6-25.0 ms, E 370-374 ms, host-add 7.2 ms, total 530-539 ms | `c3_p300_async_prof.err` |
 
-Not measured / not published: any 32K or 512K prompt, 75 W accuracy, 125 W `perf.py` standard cells (all open on
-`t_f168ae43`).
+Not measured / not published: 500+500 GSM8K+MMLU at 75 W (the 75 W cap needs root; not run), any 512K prompt or
+512K depth decode (needs the attention-depth kernel `t_eae20767`), the `prefill_long.py` 16K/32K sweep (the 32K
+NIAH cell above is one cold 32K NIAH-prose prompt).
 
 ## Traps specific to this model
 

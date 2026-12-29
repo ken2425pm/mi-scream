@@ -15,8 +15,9 @@ across two cards, the experts resident in HBM, the cards' sums meeting in pinned
 | Qwen4-35B-A3B, UD-Q4_K_XL — 32k prompt (NIAH) | **1,450 tok/s** | 125 W | ladder rung: median of 3 reps (1,447–1,453) after 1 warm-up, NIAH prose prompt 32,837 tok (needle 50 %), cold prompt; `tools/bench/prefill_long.py` on main `6d99346`; the curve below — 1,433 on the 2026-12-25 build, 1,136 before the merge |
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
-| Nemotron Cascade 3 30B-A3B, Q4_K_M — decode, short context | **44.6 tok/s** | 125 W | branch `c3/geometry` @ `442082b` (`c3_serve`, 22.4 ms/token, 8 greedy tokens); no MTP; **gates partial** (`t_f168ae43`) |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — decode (G7 protocol) | **46.5 tok/s** | 125 W | branch `c3/geometry` @ `442082b` (`c3_serve`, binary `99b70511…`); G7: temp 0.8 seed 1, 128 new tokens, 5 rounds, 3 prompts, 15 requests, per-prompt mean of medians; no MTP; **gates partial** (`t_f168ae43`) |
 | Nemotron Cascade 3 30B-A3B, Q4_K_M — 4K needle prompt read | **31.06 s** (136 tok/s) | 125 W | branch `c3/geometry` @ `442082b`; 4,239-token prompt; answer `crimson-heron-4821` matches the llama.cpp oracle |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — 32K NIAH prompt read | **109.2 tok/s** | 125 W | branch `c3/geometry` @ `442082b`; NIAH prose 32,830 tokens (needle 50 %), cold prompt, one request; NIAH 32K answer PASS; `tools/bench/niah.py` |
 
 ### Standard numbers (125 W, 512K depth)
 
