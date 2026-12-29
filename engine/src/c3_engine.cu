@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -24,6 +25,7 @@
 #include "c3_load.hpp"
 #include "c3_mamba.cuh"
 #include "c3_moe.cuh"
+#include "c3_prompt.cuh"
 #include "gguf.hpp"
 
 namespace fnx {
@@ -81,6 +83,7 @@ std::vector<uint8_t> cols_copy(const uint8_t* src, int nrows, size_t full_row, s
 struct C3Engine::Impl {
     int max_ctx = 32768;
     float eps = 1e-5f;
+    bool use_prompt = true;   // C3-9 prompt GEMMs for chunks T > 1 (FNX_C3_PROMPT=0 forces the decode path)
     int eos = 11;
     int vocab_size = 131072;
     std::unique_ptr<Gguf> g;                 // keeps the mapping alive (token_embd stays host-side)
@@ -143,6 +146,7 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     C3Plan plan = c3_plan(g);
     c3_print_plan(plan, stderr);
     im.eps = (float) g.f(std::string("nemotron_h_moe.") + "attention.layer_norm_rms_epsilon");
+    { const char* e_ = std::getenv("FNX_C3_PROMPT"); im.use_prompt = !(e_ && e_[0] == '0' && e_[1] == 0); }
     im.eos = g.has("tokenizer.ggml.eos_token_id") ? (int) g.i("tokenizer.ggml.eos_token_id") : 11;
     im.tok_embd = g.t("token_embd.weight").data;
     im.vocab_size = (int) g.t("token_embd.weight").ne[1];
@@ -377,6 +381,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
     Impl& im = *p_;
     if (T <= 0 || T > MAXT) throw std::runtime_error("c3 engine: forward T out of range");
     if (pos0 < 0 || pos0 + T > im.max_ctx) throw std::runtime_error("c3 engine: position past max_ctx");
+    const bool pp = im.use_prompt && T > 1;   // C3-9 prompt GEMMs (dense projections, router logits, shared expert)
     for (int l = 0; l < NL; ++l) {
         for (int c = 0; c < NCD; ++c) {
             Impl::Card& cd = im.card[c];
@@ -386,16 +391,25 @@ void C3Engine::forward(float* xh, int pos0, int T) {
             if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
             c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, 0);
             if (c3_is_ssm(l)) {
-                c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0);
+                if (pp) c3_pgemm(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0);
+                else c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0);
                 c3_mamba(cd.U, L.convw, L.convb, L.ssmA, L.ssmD, L.ssmDtb, L.ssmNorm, L.S, L.CS, cd.xbc, cd.ypre,
                          cd.mo, T, im.eps, 0);
-                c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, 0);
+                if (pp) c3_pgemm(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, 0);
+                else c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, 0);
             } else if (c3_is_attn(l)) {
-                c3_dense_gemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q, T, 0);
-                c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, 0);
-                c3_dense_gemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf, T, 0);
+                if (pp) {
+                    c3_pgemm(L.attnQType, L.attnQ, L.attnQRow, 2048, N, cd.xn, cd.q, T, 0);
+                    c3_pgemm(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 128, N, cd.xn, cd.kf, T, 0);
+                    c3_pgemm(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 128, N, cd.xn, cd.vf, T, 0);
+                } else {
+                    c3_dense_gemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q, T, 0);
+                    c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, 0);
+                    c3_dense_gemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf, T, 0);
+                }
                 c3_attn(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.ao, pos0, T, 0);
-                c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, 0);
+                if (pp) c3_pgemm(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, 0);
+                else c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, 0);
             } else {
                 C3MoeW mw;
                 mw.router = L.gateInp;
@@ -417,7 +431,8 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 mws.sh_out = cd.shout;
                 mws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW;
                 mws.expert_dn_stride = L.downExpStride;
-                c3_moe(mw, mws, cd.xn, cd.y, T, 0);
+                if (pp) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, 0);
+                else c3_moe(mw, mws, cd.xn, cd.y, T, 0);
             }
             e = cudaDeviceSynchronize();
             if (e != cudaSuccess) throw std::runtime_error(dev_err("block sync", e));
