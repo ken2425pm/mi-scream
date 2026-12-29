@@ -160,7 +160,7 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     for (int c = 0; c < NCD; ++c) {
         Impl::Card& cd = im.card[c];
         cd.dev = c;
-        im.hb[c].assign((size_t) MAXT * N, 0.0f);
+        im.hb[c].assign((size_t) C3Engine::PROMPT_CHUNK * N, 0.0f);   // [T][N] partial downloads (chunk-sized)
         auto up = [&](const void* src, size_t bytes) -> const uint8_t* { return dev_copy(cd.dev, src, bytes); };
         auto f32s = [&](const float* src, int off, int count) -> const float* {
             std::vector<float> h((size_t) count);
