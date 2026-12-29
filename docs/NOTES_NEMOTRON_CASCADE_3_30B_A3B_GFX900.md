@@ -100,6 +100,11 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
   32,830 tokens read in 289.0 s = 113.6 tok/s, decode 160 ms for 7 tokens at 32K depth.
 - **Prompt-path equality**: a 300-token prompt through the prompt path and through repeated decode windows gives
   the same tokens (both the ungrouped and the grouped MoE paths).
+- **16K prompt**: a 15,988-token NIAH-prose passphrase prompt gets the same greedy answer as the llama.cpp oracle
+  (' crimson-heron-4821</think>\nThe secret passphrase'), prompt read 130.9 s = 122.1 tok/s; NIAH 16K PASS
+  ('1159-AB'). Footnote: on a pathological 4x-repeated 4k prompt (16,956 tok) the oracle answers while the engine
+  continues the repeated filler (2x repeats answer; 4K/32K NIAH pass) — a marginal greedy boundary, cause not
+  isolated (INT8 KV / fp32 order suspected).
 
 ## Measured (caps quoted; every number traces to a receipt beside the plan, `/media/ken/data/scratch/mi-scream-cascade3/ref/`)
 
@@ -140,6 +145,9 @@ Not measured / not published: 500+500 GSM8K+MMLU at 75 W (the 75 W cap needs roo
 - **Prompt chunk is 64 tokens** (`C3Engine::PROMPT_CHUNK`); decode windows are 1. If you raise it, resize the
   workspaces **and** the host partial buffers (`hb`) — both were sized for 16 once and produced an out-of-range
   error and then an illegal memory access.
+- **Repetitive prompts pit the head against the question** at long context (4x the same passage: the engine
+  continues the pattern, the llama.cpp oracle answers; 2x answers, prose prompts answer). Do not read one
+  repeated-prompt miss as a long-context fault: NIAH 4K/16K/32K pass.
 - **The tiled prompt-GEMM body is slow** (4 rows x 16 tokens in shared, ~350 GFLOP/s, no faster than the decode
   GEMV) — the grouped MoE works only with the warp-per-row body (`k_c3_moe_grow`); do not select the tiled body
   for real work.
