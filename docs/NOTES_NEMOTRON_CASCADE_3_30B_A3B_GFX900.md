@@ -21,6 +21,8 @@
   512-wide (8 heads a group, eps 1e-5, gate before norm), `ssm_norm`; `ssm_out` `4096 -> N`.
 - **Attention** (6 blocks): **NoPE**, GQA 32 Q / 2 KV / head_dim 128, scale `1/sqrt(128)`, dense causal, no q/k norm,
   no bias. (`rope.dimension_count = 84` in the GGUF is unused; llama.cpp `nemotron-h.cpp` applies no rope.)
+  The decode attention is the v2 kernel (`k_c3_attn_decode2`: split-K over the key list, 4 keys in flight a warp,
+  32-bit int8 loads, deterministic split merge; `c3_attn2`).
 - **MoE** (23 blocks): 128 routed experts, top-6; **ungated relu(x)^2** up `N -> 1856` then down `1856 -> N`;
   router `ffn_gate_inp` F32 `[N, 128]` on the block input, `probs = sigmoid(logits)`, selection on
   `probs + exp_probs_b` (score space), top-6 ties lower expert index first, `weights = probs / max(sum, 6.103515625e-5) * 2.5`;
@@ -49,12 +51,14 @@
 - **Prompt path**: dense projections, router logits and the shared expert are prompt GEMMs; the MoE routed experts
   use a warp-per-row grouped GEMM (device routing tables: histogram -> offsets -> pairs) which is the default for
   prompt chunks (`FNX_C3_GROUPED=0` turns it off); the decode-style dense GEMV is kept (`FNX_C3_PROMPT=0`).
-  **Attention is still the decode kernel** (no flash-style tile) — it is small at short depth but is what will bound
-  32K/512K; and there is no chunked SSD product form for Mamba-2 (the scan is sequential over the chunk, which is
-  fine at the measured cost).
-- **Long gates not run yet**: NIAH 32K and 512K, the 500+500 GSM8K+MMLU gate at 75 W, the 125 W `perf.py` cells,
-  and the 512K depth decode cell (dense attention cost: 143.5 ms a call at n_kv 524288 for 1 layer, `c3_attn_bench.out`)
-  — all tracked on `t_f168ae43`.
+  **Attention** is the v2 split-K decode kernel (no flash-style prompt tile): at 32K it is ~4 % of a prompt chunk and
+  the 32K prompt read is 113.6 tok/s; a 512K prompt read is still hours (per-token attention at 512K depth:
+  6 layers x 12.4 ms = 74 ms/token from the bench, so a 512K depth decode is affordable, the 512K prompt is not).
+  There is no chunked SSD product form for Mamba-2 (the scan is sequential over the chunk, which is fine at the
+  measured cost).
+- **Gates not run**: NIAH 512K and the 512K depth decode cell (a 512K prompt read is hours; the depth kernel itself
+  is 12.4 ms a call at n_kv 524288), and the 500+500 GSM8K+MMLU gate at 75 W (the cap needs root) — tracked on
+  `t_f168ae43`. NIAH 4K, 32K, the 125 W `perf.py` cells and the prefill ladder are measured.
 - **Sampling**: temperature 0 greedy (argmax) and temperature > 0 plain softmax over the vocab with optional
   top_k; top_p/min_p are not implemented. No chat template in the engine (the harness tokenises and feeds ids).
 - **The engine is a two-card build** (`NCARD == 2` assert in `c3_engine.cu`); the split tables admit 2/4/8 cards
@@ -67,7 +71,7 @@ Component kernels (card 0 under `gpu-lease`; standalone benches beside the kerne
 | kernel | bench | gate |
 |---|---|---|
 | Mamba-2 (`c3_mamba.cuh`) | `c3_mamba_bench.hip` | fp64 <= 1.5e-7, 64-token chunk carry 0/131072 differ, T=1 26.6 us a call |
-| attention (`c3_attn.cuh`) | `c3_attn_bench.hip` | KV write bit-exact; fp64 <= 5.8e-7 (T=1..16, n_kv 1/31/32/33/300/4096); checksums stable |
+| attention (`c3_attn.cuh`) | `c3_attn_bench.hip`, `c3_attn2_bench.hip` | v2 (split-K + 4-key ILP + word loads, in the engine): KV write bit-exact; fp64 <= 2.7e-7 (T=1..16, n_kv 1/31/32/33/300/4096 incl split 8); checksums stable; T=1 1024 65 us / 4096 142 us / 32768 1.11 ms / 524288 12.4 ms a call (x4.4..x11.6 over the C3-6 kernel) |
 | MoE (`c3_moe.cuh`) | `c3_moe_bench.hip` | router vs llama.cpp layer-1 dump: probs 1.2e-7, top-6 identical in order, weights 1.4e-7; block vs fp64 1.0e-7 |
 | dense mixed-quant (`c3_dense.cuh`) | `c3_dense_bench.hip` | Q5_1/Q8_0/Q4_K/Q5_K vs fp64 <= 1.8e-7, column slice ok, checksums stable |
 | prompt GEMMs (`c3_prompt.cuh`) | `c3_prompt_bench.hip` | fp64 <= 1.7e-6, vs decode gemv <= 1.7e-6 |
@@ -89,8 +93,8 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
   40 greedy chains; both pass the fixed oracle prompts and the 300-token token-equality check.
 - **NIAH 4K**: `niah.py --lengths 4096 --depths 50 --max-new 64` -> PASS (`5193-NA`); its default max_new 16 only
   fits the model's preamble, not the code.
-- **NIAH 32K**: `niah.py --lengths 32768 --depths 50 --max-new 64` -> PASS (`6690-RK`); prompt 32,830 tokens read
-  in 300.8 s = 109.2 tok/s, decode 504 ms for 7 tokens at 32K depth.
+- **NIAH 32K**: `niah.py --lengths 32768 --depths 50 --max-new 64` -> PASS (`6690-RK`); with attention v2 prompt
+  32,830 tokens read in 289.0 s = 113.6 tok/s, decode 160 ms for 7 tokens at 32K depth.
 - **Prompt-path equality**: a 300-token prompt through the prompt path and through repeated decode windows gives
   the same tokens (both the ungrouped and the grouped MoE paths).
 
@@ -105,7 +109,7 @@ sha256 `99b70511627b0dedaf6c0f0b949bf98c4a6006a05b69797b2b957284a3db2569`, git h
 | G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **46.50 tok/s** per-prompt mean (pooled median 46.80, n=15) | `c3_perf_125w.out` |
 | decode, short context, 8 greedy tokens | 22.4 ms a token = 44.6 tok/s | `c3_9_async.log` |
 | decode at 4K depth | 24.9 ms a token = 40.2 tok/s (41.0 with grouped MoE default) | `c3_9_async.log`, `c3_9_default.log` |
-| decode at 32K depth (NIAH answer) | 13.9 tok/s (504 ms / 7 tokens) | `c3_niah32k.out` |
+| decode at 32K depth (NIAH answer) | **43.8 tok/s** (160 ms / 7 tokens) with attention v2 (13.9 before) | `c3_niah32k_v2.log` |
 | prompt read 4K (4,239-token needle) | **31.06 s** = 7.3 ms a token (136 tok/s) | `c3_9_default.log` |
 | prompt read 16K (NIAH prose, prefill_long, n=3) | **123.4 tok/s** (123.4-123.4) | `c3_prefill_long.out` |
 | prompt read 32K (NIAH prose, prefill_long, n=3) | **111.8 tok/s** (111.7-111.9); single 32K NIAH cell 109.2 | `c3_prefill_long.out`, `c3_niah32k.out` |
