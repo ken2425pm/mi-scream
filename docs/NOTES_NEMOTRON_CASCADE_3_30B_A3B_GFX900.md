@@ -82,8 +82,11 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
 - **Greedy, three oracle prompts**: "The capital of France is" -> the oracle's 8 tokens; the arithmetic prompt
   -> ` 1161.`; the 4,239-token needle prompt -> ` crimson-heron-4821` (and the same through the prompt GEMM path
   and the grouped MoE path).
-- **40-item GSM8K sanity** (decoded with the GGUF vocabulary): 19/40, stream md5 `4c22e8470842ef567df69cd5b5d155ff`
-  (most misses are the 256-token budget cutting the chain).
+- **40-item GSM8K sanity** (decoded with the GGUF vocabulary; misses are mostly the 256-token budget cutting the
+  chain): two reference streams — decode path (`FNX_C3_PROMPT=0`, the arithmetic anchor): 19/40, md5
+  `4c22e8470842ef567df69cd5b5d155ff`; default fast prompt path (prompt GEMMs + grouped MoE): 15/40, md5
+  `58e6cd527ed7465925a6521449c3da9e`. The prompt path's different accumulation order (~1e-6 logits) flips ~4 of
+  40 greedy chains; both pass the fixed oracle prompts and the 300-token token-equality check.
 - **NIAH 4K**: `niah.py --lengths 4096 --depths 50 --max-new 64` -> PASS (`5193-NA`); its default max_new 16 only
   fits the model's preamble, not the code.
 - **NIAH 32K**: `niah.py --lengths 32768 --depths 50 --max-new 64` -> PASS (`6690-RK`); prompt 32,830 tokens read
