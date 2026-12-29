@@ -120,20 +120,32 @@ int main(int argc, char** argv) {
         std::vector<char> seen((size_t) T * TOPK, 0);
         for (int p = 0; p < T * TOPK && perm; ++p) { if (ppos[(size_t) p] < 0 || ppos[(size_t) p] >= T * TOPK || seen[(size_t) ppos[(size_t) p]]) perm = false; else seen[(size_t) ppos[(size_t) p]] = 1; }
         for (int e = 0; e <= NEXP && perm; ++e) if (off[(size_t) e] < 0 || off[(size_t) e] > T * TOPK) perm = false;
-        // stability of the grouped path
+        // warp-per-row grouped variant: agreement vs decode, stability, timing
+        c3_moe_prompt_grouped_w(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y4((size_t) T * N);
+        CK(cudaMemcpy(y4.data(), d_y2, y4.size() * 4, cudaMemcpyDeviceToHost));
+        const double diffw = nrm_rel(y4, y1);
+        c3_moe_prompt_grouped_w(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y5((size_t) T * N);
+        CK(cudaMemcpy(y5.data(), d_y2, y5.size() * 4, cudaMemcpyDeviceToHost));
+        const bool stablew = fnv(y4.data(), y4.size()) == fnv(y5.data(), y5.size());
+        // stability of the tiled grouped path
         c3_moe_prompt_grouped(w, ws, g, d_x, d_y2, T, 0);
         CK(cudaDeviceSynchronize());
         std::vector<float> y3((size_t) T * N);
         CK(cudaMemcpy(y3.data(), d_y2, y3.size() * 4, cudaMemcpyDeviceToHost));
         const bool stable = fnv(y2.data(), y2.size()) == fnv(y3.data(), y3.size());
-        if (diff > 2e-5 || !perm || !stable) pass = false;
+        if (diff > 2e-5 || diffw > 2e-5 || !perm || !stable || !stablew) pass = false;
         // timings
         auto time_it = [&](int which, int it) {
             cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
             CK(cudaEventRecord(e0));
             for (int i = 0; i < it; ++i) {
                 if (which == 0) c3_moe(w, ws, d_x, d_y1, T, 0);
-                else c3_moe_prompt_grouped(w, ws, g, d_x, d_y2, T, 0);
+                else if (which == 1) c3_moe_prompt_grouped(w, ws, g, d_x, d_y2, T, 0);
+                else c3_moe_prompt_grouped_w(w, ws, g, d_x, d_y2, T, 0);
             }
             CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
             float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
@@ -141,9 +153,10 @@ int main(int argc, char** argv) {
             return ms * 1000.0 / it;
         };
         const int it = T >= 64 ? (iters / 2 + 1) : iters;
-        const double td = time_it(0, it), tg = time_it(1, it);
-        std::printf("T=%3d  grouped-vs-decode %.2e  tables %s  chk %016llx stable %d | decode %8.1f us  grouped %8.1f us  x%.2f\n",
-                    T, diff, perm ? "ok" : "BAD", (unsigned long long) fnv(y2.data(), y2.size()), (int) stable, td, tg, td / tg);
+        const double td = time_it(0, it), tg = time_it(1, it), tw = time_it(2, it);
+        std::printf("T=%3d  tile %.2e warp %.2e (vs decode) tables %s warp-chk %016llx %s | decode %8.1f us  tile-grp %8.1f us x%.2f  warp-grp %8.1f us x%.2f\n",
+                    T, diff, diffw, perm ? "ok" : "BAD", (unsigned long long) fnv(y4.data(), y4.size()),
+                    stablew ? "stable" : "UNSTABLE", td, tg, td / tg, tw, td / tw);
     }
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
