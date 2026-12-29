@@ -125,6 +125,7 @@ struct C3Engine::Impl {
         float *rlog = nullptr, *rprob = nullptr, *rwt = nullptr;
         int* rsel = nullptr;
         float *upout = nullptr, *dnout = nullptr, *shuout = nullptr, *shout = nullptr;
+        float* attn_work = nullptr;   // C3-9/t_eae20767: split-K attention partials [C3_AT_SPLIT][T][16][130]
         float* vout = nullptr;        // [1][65536]
         const uint8_t* outW = nullptr;   // [65536][N/32*34] Q8_0
         const float* outNorm = nullptr;  // [N] f32
@@ -356,6 +357,7 @@ void C3Engine::load(const std::string& path, int max_ctx) {
         cd.ypre = (float*) dev_alloc(cd.dev, t * C3_MB_X * 4);
         cd.mo = (float*) dev_alloc(cd.dev, t * C3_MB_X * 4);
         cd.q = (float*) dev_alloc(cd.dev, t * C3_AT_QW * 4);
+        cd.attn_work = (float*) dev_alloc(cd.dev, (size_t) C3_AT_SPLIT * t * C3_AT_HEADS * C3_AT_PLEN * 4);
         cd.kf = (float*) dev_alloc(cd.dev, t * 128 * 4);
         cd.vf = (float*) dev_alloc(cd.dev, t * 128 * 4);
         cd.ao = (float*) dev_alloc(cd.dev, t * C3_AT_QW * 4);
@@ -459,7 +461,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                     c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, s);
                     c3_dense_gemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf, T, s);
                 }
-                c3_attn(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.ao, pos0, T, s);
+                c3_attn2(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.attn_work, cd.ao, pos0, T, s);
                 if (pp) c3_pgemm(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, s);
                 else c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, s);
             } else {

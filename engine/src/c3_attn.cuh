@@ -160,4 +160,142 @@ inline void c3_attn(const float* q, const float* kf, const float* vf, int8_t* K,
     k_c3_attn_decode<<<dim3((unsigned) T, C3_AT_HEADS), 256, 0, s>>>(q, K, KS, V, VS, out, pos0, T);
 }
 
+// ---- C3-6 follow-up (t_eae20767): the depth-capable decode attention (v2) ------------------------------------------
+// Split-K over the key list + 4 keys in flight per warp + 32-bit word loads of the int8 K/V (one lane = 4 dims,
+// unchanged). grid (T, C3_AT_HEADS, split), block 256 (8 warps); each block covers a contiguous slice of the keys,
+// keeps its online-softmax partial (m, l, acc[128]) in work[split][T][C3_AT_HEADS][C3_AT_PLEN]; the merge kernel
+// reduces the splits in s order (deterministic).
+constexpr int C3_AT_SPLIT = 8;     // max split-K blocks per (token, head)
+constexpr int C3_AT_PLEN = 130;    // floats per partial: m, l, acc[128]... (2 + 128)
+
+__device__ __forceinline__ float c3_s8(uint32_t w, int k) {
+    return (float) (int) (int8_t) ((w >> (8 * k)) & 0xffu);
+}
+
+__global__ void __launch_bounds__(256) k_c3_attn_decode2(
+        const float* __restrict__ q, const int8_t* __restrict__ K, const uint16_t* __restrict__ KS,
+        const int8_t* __restrict__ V, const uint16_t* __restrict__ VS, float* __restrict__ work,
+        int pos0, int T, int split) {
+    __shared__ float sacc[8][C3_AT_HD];
+    __shared__ float sm[8], sl[8];
+    const int t = (int) blockIdx.x, h = (int) blockIdx.y, sp = (int) blockIdx.z;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nkv = pos0 + t + 1;
+    const int kc = (nkv + split - 1) / split;
+    const int j0 = sp * kc;
+    const int j1 = j0 + kc < nkv ? j0 + kc : nkv;
+    const int d0 = 4 * lane, vg = lane >> 3;
+    const float* qh = q + ((size_t) t * C3_AT_HEADS + h) * C3_AT_HD;
+    float qv[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) qv[k] = qh[d0 + k];
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float m = -INFINITY, l = 0.0f;
+    for (int jb = j0 + warp; jb < j1; jb += 32) {
+        int key[4];
+        bool ok[4];
+        uint32_t wk[4], wv[4];
+        float ksc[4], vsc[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            key[k] = jb + 8 * k;
+            ok[k] = key[k] < j1;
+            if (ok[k]) {
+                wk[k] = *(const uint32_t*) (K + (size_t) key[k] * C3_AT_HD + d0);
+                ksc[k] = c3_h2f(KS[(size_t) key[k] * C3_AT_VG + vg]);
+                wv[k] = *(const uint32_t*) (V + (size_t) key[k] * C3_AT_HD + d0);
+                vsc[k] = c3_h2f(VS[(size_t) key[k] * C3_AT_VG + vg]);
+            } else {
+                wk[k] = 0; wv[k] = 0; ksc[k] = 0.0f; vsc[k] = 0.0f;
+            }
+        }
+        float sc[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            sc[k] = (qv[0] * c3_s8(wk[k], 0) + qv[1] * c3_s8(wk[k], 1) + qv[2] * c3_s8(wk[k], 2) + qv[3] * c3_s8(wk[k], 3)) * ksc[k];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sc[k] += __shfl_xor_sync(0xffffffffu, sc[k], o);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) sc[k] = ok[k] ? sc[k] * (1.0f / sqrtf((float) C3_AT_HD)) : -INFINITY;
+        float mx = m;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) mx = fmaxf(mx, sc[k]);
+        if (mx > m) {
+            const float corr = expf(m - mx);
+            l *= corr;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[j] *= corr;
+            m = mx;
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (ok[k]) {
+                const float p = expf(sc[k] - m);
+                l += p;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[j] += p * c3_s8(wv[k], j) * vsc[k];
+            }
+        }
+    }
+    sacc[warp][d0 + 0] = acc[0];
+    sacc[warp][d0 + 1] = acc[1];
+    sacc[warp][d0 + 2] = acc[2];
+    sacc[warp][d0 + 3] = acc[3];
+    if (lane == 0) { sm[warp] = m; sl[warp] = l; }
+    __syncthreads();
+    if (tid < C3_AT_HD) {
+        float mx = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) mx = fmaxf(mx, sm[w]);
+        float a = 0.0f, ll = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const float e = expf(sm[w] - mx);
+            a += sacc[w][tid] * e;
+            ll += sl[w] * e;
+        }
+        float* wp = work + (((size_t) sp * T + t) * C3_AT_HEADS + h) * C3_AT_PLEN;
+        if (tid == 0) { wp[0] = mx; wp[1] = ll; }
+        wp[2 + tid] = a;
+    }
+}
+
+// merge the split partials in split order (deterministic): grid (T, C3_AT_HEADS), block 128
+__global__ void __launch_bounds__(128) k_c3_attn_merge(const float* __restrict__ work, float* __restrict__ out,
+                                                       int T, int split) {
+    const int t = (int) blockIdx.x, h = (int) blockIdx.y, d = (int) threadIdx.x;
+    float mx = -INFINITY;
+    for (int s = 0; s < split; ++s) {
+        const float* wp = work + (((size_t) s * T + t) * C3_AT_HEADS + h) * C3_AT_PLEN;
+        mx = fmaxf(mx, wp[0]);
+    }
+    float a = 0.0f, ll = 0.0f;
+    for (int s = 0; s < split; ++s) {
+        const float* wp = work + (((size_t) s * T + t) * C3_AT_HEADS + h) * C3_AT_PLEN;
+        const float e = expf(wp[0] - mx);
+        a += wp[2 + d] * e;
+        ll += wp[1] * e;
+    }
+    out[((size_t) t * C3_AT_HEADS + h) * C3_AT_HD + d] = a / ll;
+}
+
+// v2 call: kv write, then split-K decode + merge. work: [C3_AT_SPLIT][T][C3_AT_HEADS][C3_AT_PLEN] f32
+// (4.3 MB for T=64). split fills ~128 blocks when T is small and keeps >= 256 keys a block.
+inline void c3_attn2(const float* q, const float* kf, const float* vf, int8_t* K, uint16_t* KS, int8_t* V,
+                     uint16_t* VS, float* work, float* out, int pos0, int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    k_c3_kv_write<<<dim3((unsigned) T, 2), 128, 0, s>>>(kf, vf, K, KS, V, VS, pos0, T);
+    const int nkv = pos0 + T;
+    int split = 128 / (T * C3_AT_HEADS);
+    if (split < 1) split = 1;
+    if (split > C3_AT_SPLIT) split = C3_AT_SPLIT;
+    const int cap = nkv / 256;
+    if (split > cap) split = cap < 1 ? 1 : cap;
+    k_c3_attn_decode2<<<dim3((unsigned) T, C3_AT_HEADS, (unsigned) split), 256, 0, s>>>(q, K, KS, V, VS, work, pos0, T, split);
+    k_c3_attn_merge<<<dim3((unsigned) T, C3_AT_HEADS), 128, 0, s>>>(work, out, T, split);
+}
+
 }  // namespace fnx
