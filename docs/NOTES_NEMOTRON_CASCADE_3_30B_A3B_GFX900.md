@@ -143,7 +143,7 @@ pre-grouped-default/attention v2).
 
 | cell | value | receipt |
 |---|---|---|
-| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **48.92 tok/s** per-prompt mean on the MoE-v2 binary (medians 49.06 / 48.86 / 48.84; pooled 48.86, n=15); 47.41 on the v3 binary, 47.22 on c4b9e74, 46.50 on 442082b. G7 is temp 0.8: the host sampling path (131k exp + allocs a token) masks the forward gain; the greedy 8-token step after the 300-token prompt is the clean A/B: 150.1 -> 115.6 ms (-23 %) | `c3_perf_125w_moev2.out`, `c3_perf_125w_a3.out`, `c3_perf_125w_final.out` |
+| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **48.92 tok/s** per-prompt mean on the MoE-v2 binary (medians 49.06 / 48.86 / 48.84; pooled 48.86, n=15); 47.41 on the v3 binary, 47.22 on c4b9e74, 46.50 on 442082b. G7 is temp 0.8: the host pick_token sampling path costs ~3.8 ms/token (measured: GEN 64 temp 0 = 66.58 tok/s, temp 0.8 = 53.19 tok/s, `ref/c3_decode_diag.log`), which masks the forward gain; the greedy 8-token step after the 300-token prompt is the clean A/B: 150.1 -> 115.6 ms (-23 %) | `c3_perf_125w_moev2.out`, `c3_perf_125w_a3.out`, `c3_perf_125w_final.out` |
 | decode, short context, 8 greedy tokens | 22.4 ms a token = 44.6 tok/s | `c3_9_async.log` |
 | decode at 4K depth | 24.9 ms a token = 40.2 tok/s (41.0 with grouped MoE default) | `c3_9_async.log`, `c3_9_default.log` |
 | decode at 32K depth (NIAH answer) | **43.8 tok/s** (160 ms / 7 tokens) with attention v2 (13.9 before) | `c3_niah32k_v2.log` |
