@@ -134,14 +134,14 @@ default, attention v2 split-K, async two-card. The 2026-12-28 rows below name th
 
 | cell | value | receipt |
 |---|---|---|
-| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **47.22 tok/s** per-prompt mean (pooled median 46.09, n=15; per-prompt medians 46.82 / 48.91 / 45.93); 46.50 on the earlier binary | `c3_perf_125w_final.out`, `c3_perf_125w.out` |
+| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **47.41 tok/s** per-prompt mean on the v3 binary (pooled median 47.07, n=15; medians 49.25 / 47.07 / 45.91); 47.22 on the c4b9e74 binary; 46.50 on 442082b | `c3_perf_125w_a3.out`, `c3_perf_125w_final.out`, `c3_perf_125w.out` |
 | decode, short context, 8 greedy tokens | 22.4 ms a token = 44.6 tok/s | `c3_9_async.log` |
 | decode at 4K depth | 24.9 ms a token = 40.2 tok/s (41.0 with grouped MoE default) | `c3_9_async.log`, `c3_9_default.log` |
 | decode at 32K depth (NIAH answer) | **43.8 tok/s** (160 ms / 7 tokens) with attention v2 (13.9 before) | `c3_niah32k_v2.log` |
 | prompt read 4K (4,239-token needle) | **31.06 s** = 7.3 ms a token (136 tok/s); final binary 4,156-token NIAH depths 0/50/100 all PASS, prompt 30.9 s = 134.4 tok/s, decode 54.0 tok/s | `c3_9_default.log`, `c3_niah4k_final.out` |
-| prompt read 16K (NIAH prose, prefill_long, n=3) | **124.6 tok/s** (124.4-124.6), sclk 1270/1243 MHz; 123.4 on the earlier binary | `c3_prefill_long_final.out`, `c3_prefill_long.out` |
-| prompt read 32K (NIAH prose, prefill_long, n=3) | **113.8 tok/s** (113.7-113.8), sclk 1259/1231 MHz; single 32K NIAH cell 113.6 post-v2 | `c3_prefill_long_final.out`, `c3_niah32k_v2.log` |
-| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 129.3 / 136.3 / 134.4 tok/s | `c3_perf_125w_final.out` |
+| prompt read 16K (NIAH prose, prefill_long, n=3) | **131.5 tok/s** (131.4-131.5), sclk 1284/1254 MHz on the v3 binary; 124.6 on c4b9e74; 123.4 on 442082b | `c3_prefill_long_a3.out`, `c3_prefill_long_final.out`, `c3_prefill_long.out` |
+| prompt read 32K (NIAH prose, prefill_long, n=3) | **127.5 tok/s** (127.3-127.5), sclk 1281/1254 MHz on the v3 binary; 113.8 on c4b9e74; single 32K NIAH cell 127.8 post-v3 | `c3_prefill_long_a3.out`, `c3_prefill_long_final.out`, `c3_niah32k_a3.out` |
+| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 128.0 / 136.4 / 136.1 tok/s on the v3 binary (129.3 / 136.3 / 134.4 on c4b9e74) | `c3_perf_125w_a3.out`, `c3_perf_125w_final.out` |
 | 500-item accuracy, 125 W, fast prompt path | gsm8k **208/500 (41.6 %)** md5 `9bb70197…` (111,758 tok); mmlu **239/500 (47.8 %)** md5 `e189d3e5…` (3,598 tok) | `c3_accuracy_500_default.json`, `c3_11_acc500.log` |
 | 500-item accuracy, 125 W, decode path (`FNX_C3_PROMPT=0`) | gsm8k **212/500 (42.4 %)** md5 `49f7a5de…`; mmlu **242/500 (48.4 %)** md5 `b629971a…` | `c3_accuracy_500_decode.json` |
 | prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
