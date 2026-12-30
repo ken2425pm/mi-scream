@@ -118,8 +118,7 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
   13/40, md5 `4210d5d3120668e18b68c8b5acde6039`; decode path (`FNX_C3_PROMPT=0`) 15/40, md5
   `b7e3b48c21c861730cf764d7a231f5c4` — both identical to stage 2 (stage 3 SoA reads and the stage-4 device sum are
   bit-identical; bench checksums). Earlier streams: MoE v2 18/40 `c0836fd7…`, pre-v3 15/40 `58e6cd52…` / decode
-  19/40 `4c22e847…`. The 500+500 refresh on this binary is running (`ref/c3_s34_acc500.log`); the cells recorded on
-  c4b9e74 (default 208/239, decode 212/242) remain the last full-set numbers until it lands.
+  19/40 `4c22e847…`. 500+500 refresh on this binary (125 W): default path gsm8k 206/500 md5 `5fae75d5424b…`, mmlu 243/500 md5 `d0bd32ce012b…`; decode path gsm8k 215/500 md5 `d0bee9c2dfea…`, mmlu 241/500 md5 `8240d74cbf2a…` (ref/c3_accuracy_500_s34_default.json / _decode.json) — vs c4b9e74 (default 208/239, decode 212/242).
 - **NIAH 4K**: `niah.py --lengths 4096 --depths 50 --max-new 64` -> PASS (`5193-NA`); its default max_new 16 only
   fits the model's preamble, not the code.
 - **NIAH 32K**: `niah.py --lengths 32768 --depths 50 --max-new 64` -> PASS (`6690-RK`); with attention v2 prompt
