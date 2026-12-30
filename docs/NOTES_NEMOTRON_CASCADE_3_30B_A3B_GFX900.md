@@ -6,7 +6,7 @@
 | **GPU** | 2 × AMD Radeon Instinct **MI-25** (Vega10, **gfx900**), 16 GB HBM2 each |
 | **Build** | `C3=1 bash build.sh` (host loader check) then `bash engine/tools/build-c3-serve.sh` → `build-gfx900-c3/c3_serve` |
 | **Geometry** | `FNX_C3`: `N=2688, NL=52, NEXP=128, TOPK=6, FF=1856, FF_SH=3712`; Mamba-2 `64 heads x 64 x state 128` / 8 groups / conv 4; NoPE GQA `32 Q / 2 KV / 128` |
-| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (final binary `176b1e74…`, git `c4b9e74`); 16K prompt answer matches the llama.cpp oracle; open: 512K NIAH + 512K depth decode, 500+500 at 75 W (root), optional prompt-attention tile (`t_caa820ae`, `t_f168ae43`, `t_9d5f19bd`). Not merged to `main`, not pushed. |
+| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (final binary `176b1e74…`, git `c4b9e74`); 16K prompt answer matches the llama.cpp oracle; open: 512K NIAH + 512K depth decode (hours), 500+500 at 75 W (measured at 125 W: gsm8k 208/500, mmlu 239/500; the 75 W cap needs root), optional prompt-attention tile (`t_caa820ae`, `t_f168ae43`, `t_9d5f19bd`). Not merged to `main`, not pushed. |
 | **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
 ## Geometry (measured from the GGUF header: `gguf_facts.out` beside the plan)
@@ -60,8 +60,9 @@
   a chunked SSD product form is not warranted). The dense prompt GEMMs use a 16-token tile (4 weight reads per
   64-token chunk) — the obvious S-stage win is a 32/64-token tile.
 - **Gates not run**: NIAH 512K and the 512K depth decode cell (a 512K prompt read is hours; the depth kernel itself
-  is 12.4 ms a call at n_kv 524288), and the 500+500 GSM8K+MMLU gate at 75 W (the cap needs root) — tracked on
-  `t_f168ae43`. NIAH 4K, 32K, the 125 W `perf.py` cells and the prefill ladder are measured.
+  is 12.4 ms a call at n_kv 524288), and the 500+500 GSM8K+MMLU gate at 75 W (the cap needs root; the same gate
+  is measured at 125 W: gsm8k 208/500, mmlu 239/500) — tracked on `t_f168ae43`. NIAH 4K/16K/32K, the 125 W
+  `perf.py` cells, the prefill ladder and the 125 W 500+500 accuracy cells are measured.
 - **Sampling**: temperature 0 greedy (argmax) and temperature > 0 plain softmax over the vocab with optional
   top_k; top_p/min_p are not implemented. No chat template in the engine (the harness tokenises and feeds ids).
 - **The engine is a two-card build** (`NCARD == 2` assert in `c3_engine.cu`); the split tables admit 2/4/8 cards
@@ -105,6 +106,15 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
   ('1159-AB'). Footnote: on a pathological 4x-repeated 4k prompt (16,956 tok) the oracle answers while the engine
   continues the repeated filler (2x repeats answer; 4K/32K NIAH pass) — a marginal greedy boundary, cause not
   isolated (INT8 KV / fp32 order suspected).
+- **500+500 accuracy, 125 W** (final binary; runner `ref/c3_accuracy.py`: Cascade GGUF vocab via `ref/detok_ids.py`,
+  prompts / extract rules / dataset keys from `tests/regression.py`, one engine load):
+  default fast prompt path gsm8k **208/500 (41.6 %)** md5 `9bb70197a6476bd69ca836d1e4882d7e` (111,758 tokens),
+  mmlu **239/500 (47.8 %)** md5 `e189d3e57490a8d77ddaa7688771ed11` (3,598 tokens), 1,000 requests in 2,764 s;
+  decode path (`FNX_C3_PROMPT=0`) gsm8k **212/500 (42.4 %)** md5 `49f7a5de42c3b09d2520adb29e61eb00`,
+  mmlu **242/500 (48.4 %)** md5 `b629971a368afec9532729a6de43266e`, 3,002 s. At 500 items the prompt-path
+  accumulation-order delta is ~1 pp (gsm8k -4 items, mmlu -3) — the 15/40 vs 19/40 split on the 40-item subset was
+  noise. references.json lines 398/500, 408/500 are Qwen4's arm-B — not comparable. NOT the 75 W cell (cap needs
+  root).
 
 ## Measured (caps quoted; every number traces to a receipt beside the plan, `/media/ken/data/scratch/mi-scream-cascade3/ref/`)
 
@@ -124,6 +134,8 @@ default, attention v2 split-K, async two-card. The 2026-12-28 rows below name th
 | prompt read 16K (NIAH prose, prefill_long, n=3) | **124.6 tok/s** (124.4-124.6), sclk 1270/1243 MHz; 123.4 on the earlier binary | `c3_prefill_long_final.out`, `c3_prefill_long.out` |
 | prompt read 32K (NIAH prose, prefill_long, n=3) | **113.8 tok/s** (113.7-113.8), sclk 1259/1231 MHz; single 32K NIAH cell 113.6 post-v2 | `c3_prefill_long_final.out`, `c3_niah32k_v2.log` |
 | filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 129.3 / 136.3 / 134.4 tok/s | `c3_perf_125w_final.out` |
+| 500-item accuracy, 125 W, fast prompt path | gsm8k **208/500 (41.6 %)** md5 `9bb70197…` (111,758 tok); mmlu **239/500 (47.8 %)** md5 `e189d3e5…` (3,598 tok) | `c3_accuracy_500_default.json`, `c3_11_acc500.log` |
+| 500-item accuracy, 125 W, decode path (`FNX_C3_PROMPT=0`) | gsm8k **212/500 (42.4 %)** md5 `49f7a5de…`; mmlu **242/500 (48.4 %)** md5 `b629971a…` | `c3_accuracy_500_decode.json` |
 | prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
 | load from warm page cache | 38.8 s | `c3_serve_smoke.err` |
 | grouped MoE vs decode-style (per block) | x1.20 @T=32, x1.40 @T=64, x1.74 @T=128 | `c3_moe_grouped_bench_v2.out` |
@@ -131,9 +143,9 @@ default, attention v2 split-K, async two-card. The 2026-12-28 rows below name th
 | decode T=1, greedy (prof on) | 15.5 ms/token at 300 ctx; 15.9 at 4k; 18.1 at 16k (S ~4.8-4.9, A 1.5->3.6, E 9.0-9.5) | `c3_prof_{300,4k,16k}.err` |
 | stage table, 64-token chunk (before grouped default) | S 127-134 ms, A 23.6-25.0 ms, E 370-374 ms, host-add 7.2 ms, total 530-539 ms | `c3_p300_async_prof.err` |
 
-Not measured / not published: 500+500 GSM8K+MMLU at 75 W (the 75 W cap needs root; not run), any 512K prompt or
-512K depth decode (the depth kernel now exists: 12.4 ms a call, 74 ms/token for the 6 layers at 512K, but a 512K
-prompt read is hours at the measured attention share).
+Not measured / not published: 500+500 GSM8K+MMLU at 75 W (measured at 125 W above; the 75 W cap needs root), any
+512K prompt or 512K depth decode (the depth kernel now exists: 12.4 ms a call, 74 ms/token for the 6 layers at
+512K, but a 512K prompt read is hours at the measured attention share).
 
 ## Traps specific to this model
 

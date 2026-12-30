@@ -19,6 +19,7 @@ across two cards, the experts resident in HBM, the cards' sums meeting in pinned
 | Nemotron Cascade 3 30B-A3B, Q4_K_M — 4K needle prompt read | **31.06 s** (136 tok/s) | 125 W | branch `c3/geometry`; 4,239-token prompt; answer `crimson-heron-4821` matches the llama.cpp oracle; final binary 4K NIAH depths 0/50/100 all PASS (prompt 30.9 s = 134.4 tok/s, decode 54.0 tok/s) |
 | Nemotron Cascade 3 30B-A3B, Q4_K_M — 16k prompt (NIAH) | **124.6 tok/s** | 125 W | ladder rung: median of 3 reps (124.4–124.6) after 1 warm-up, NIAH prose 16,454 tok (needle 50 %), cold prompt; `tools/bench/prefill_long.py` on branch `c3/geometry` @ `c4b9e74` (binary `176b1e74…`); sclk 1270/1243 MHz; 16K prompt answer matches the llama.cpp oracle |
 | Nemotron Cascade 3 30B-A3B, Q4_K_M — 32k prompt (NIAH) | **113.8 tok/s** | 125 W | ladder rung: median of 3 reps (113.7–113.8) after 1 warm-up, NIAH prose 32,830 tok (needle 50 %), cold prompt; `prefill_long.py` same build; NIAH 32K answer PASS (`niah.py`, depth 50), decode at 32K depth 43.8 tok/s |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — GSM8K / MMLU 500+500 | **208/500** · **239/500** | 125 W | default build @ `c4b9e74`, INT8 KV, greedy (`ref/c3_accuracy.py`, Cascade GGUF vocab); stream md5 `9bb70197…` · `e189d3e5…`; decode path `FNX_C3_PROMPT=0`: 212/500 · 242/500 (md5 `49f7a5de…` · `b629971a…`); 1,000 requests in 2,764 s / 3,002 s; **75 W cell not run** (cap needs root) |
 
 ### Standard numbers (125 W, 512K depth)
 
@@ -79,8 +80,10 @@ measures it, and the row-split geometry has never been validated at its widths �
 at the 27B branch.
 
 **Nemotron Cascade 3 30B-A3B** (`C3=1`, `nemotron_h_moe`, the fourth geometry `FNX_C3`) is **in progress on branch
-`c3/geometry`** — engine, component kernel gates, the 4K needle answer and NIAH 4K pass; the 32K/512K NIAH gates,
-the 500+500 accuracy gate and the 125 W standard cells are still open. Not merged to `main`. See
+`c3/geometry`** — engine, component kernel gates, NIAH 4K/16K/32K PASS, the 125 W standard cells (G7 47.2 tok/s,
+prefill 16K 124.6 / 32K 113.8 tok/s) and the 500+500 GSM8K/MMLU gate (208/500 · 239/500 at 125 W) are measured;
+the 512K NIAH / 512K depth decode cell (hours for the prompt read) and the 75 W cap remain open. Not merged to
+`main`. See
 [`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
 
 ## Status
