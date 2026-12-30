@@ -177,6 +177,7 @@ int main(int argc, char** argv) {
                 std::string finish = "length";
                 const char* spece = std::getenv("FNX_C3_SPEC");
                 const bool spec_on = spece && spece[0] == '1' && eng.d2_ready() && temp <= 0.0;
+                long sp_rounds = 0, sp_drafted = 0, sp_accepted = 0, sp_singles = 0;
                 if (spec_on) {
                     // DFlash2 drafter verify loop (greedy): state processed through pos-1 tokens; lg = logits at pos-1
                     // (predicts the token at pos). The anchor token at pos is picked from lg, drafted forward with the
@@ -194,6 +195,8 @@ int main(int argc, char** argv) {
                         int m = 0;
                         if (!drafts.empty()) {
                             const int k = (int) drafts.size();
+                            ++sp_rounds;
+                            sp_drafted += k;
                             std::vector<int> btoks;
                             btoks.reserve((size_t) k + 1);
                             btoks.push_back(tok);
@@ -213,6 +216,7 @@ int main(int argc, char** argv) {
                                 eng.forward(xh.data(), pos, m + 1);
                                 eng.logits_multi(xh.data(), m + 1, lgm);
                             }
+                            sp_accepted += m;
                             lg.assign(lgm.begin() + (size_t) m * (size_t) V, lgm.begin() + (size_t) (m + 1) * (size_t) V);
                             std::printf("T %d\n", tok);
                             std::fflush(stdout);
@@ -229,6 +233,7 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         // no drafts this round: one normal step
+                        ++sp_singles;
                         std::printf("T %d\n", tok);
                         std::fflush(stdout);
                         ++generated;
@@ -253,6 +258,12 @@ int main(int argc, char** argv) {
                     }
                 }
                 const double decode_ms = now_ms() - td;
+                if (spec_on) {
+                    const double pct = sp_drafted > 0 ? 100.0 * (double) sp_accepted / (double) sp_drafted : 0.0;
+                    const double tpr = sp_rounds > 0 ? (double) (sp_rounds + sp_accepted + sp_rounds) / (double) sp_rounds : 0.0;
+                    std::fprintf(stderr, "c3 spec: rounds %ld, drafted %ld, accepted %ld (%.1f %%), singles %ld, %.2f tokens per round\n",
+                                 sp_rounds, sp_drafted, sp_accepted, pct, sp_singles, tpr);
+                }
                 std::printf("DONE %d %d %.1f %.1f %s 0 0 0\n", generated, n, prompt_ms, decode_ms, finish.c_str());
                 std::fflush(stdout);
                 std::fprintf(stderr, "c3_serve: prompt %d tokens %.1f ms, %d generated %.1f ms (%.2f tok/s), finish %s\n",
