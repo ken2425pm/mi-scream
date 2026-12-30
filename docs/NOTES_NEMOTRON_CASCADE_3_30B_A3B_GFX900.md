@@ -6,7 +6,7 @@
 | **GPU** | 2 × AMD Radeon Instinct **MI-25** (Vega10, **gfx900**), 16 GB HBM2 each |
 | **Build** | `C3=1 bash build.sh` (host loader check) then `bash engine/tools/build-c3-serve.sh` → `build-gfx900-c3/c3_serve` |
 | **Geometry** | `FNX_C3`: `N=2688, NL=52, NEXP=128, TOPK=6, FF=1856, FF_SH=3712`; Mamba-2 `64 heads x 64 x state 128` / 8 groups / conv 4; NoPE GQA `32 Q / 2 KV / 128` |
-| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (final binary `176b1e74…`, git `c4b9e74`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 landed (`t_9d5f19bd`, binary `b216fb1b…`); gates complete except the 512K NIAH / 512K depth decode cell, deferred by Ken 2026-12-29 (`t_f168ae43`); the 75 W cap was waived by Ken 2026-12-29 (the 500+500 gate is the 125 W run: gsm8k 208/500, mmlu 239/500). C3-11 and C3-12 done; not merged to `main`, not pushed. |
+| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (MoE-v2 binary `15e5c07e…`, code `54bc624`; before it v3 `b216fb1b…` / `afe14d3`, c4b9e74 `176b1e74…`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 (`t_9d5f19bd`) and MoE v2 decode + grouped grow v2 (`t_71b32e2b` stage 1) landed; gates complete except the 512K NIAH / 512K depth decode cell, deferred by Ken 2026-12-29 (`t_f168ae43`); the 75 W cap was waived by Ken 2026-12-29 (the 500+500 gate is the 125 W run: gsm8k 208/500, mmlu 239/500). C3-11 and C3-12 done; not merged to `main`, not pushed. |
 | **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
 ## Geometry (measured from the GGUF header: `gguf_facts.out` beside the plan)
@@ -57,7 +57,13 @@
   v2 kernel at T=64 (bench, 26.5 / 72.4 / 146.0 us a token a layer). In-engine at 16k: A 1.08 -> 0.614 ms/token
   (13.8 % -> 8.2 %), last chunk A 111.4 -> 51.6 ms; 16k prompt 130.9 -> 120.8 s (132.3 tok/s), NIAH 32K prompt
   113.6 -> 127.8 tok/s. Still: 16 heads re-dequantize the same K/V tile (16 blocks a head-group) — the next lever
-  if more is wanted. A 512K prompt read is still hours (~4.4 h estimated at 125 W; per-token attention at 512K
+  if more is wanted. **MoE** (t_71b32e2b, 2026-12-30): decode MoE block T=1 449.2 -> 236.7 us in the bench
+  (x1.90: gemv_v2 256-thread 8-row blocks with padded [nb][33] shared x, Q5_1 as 3x uint2 / Q8_0 as 17x uint16,
+  relu2 folded, parallel router topk 28.5 -> 15.8 us, shared expert on a second stream); bit-identical outputs;
+  engine decode E 9.0 -> 6.0 ms/token, decode 15.5 -> 12.3-12.6 ms (greedy step -23 %). Grouped prompt MoE grow
+  v2 (256-thread 8-row blocks, vector wsub, relu2 fold) x1.26-1.54 over the old grow; prompt E 4.742 -> 3.651
+  ms/token (57 % of prompt). Next levers: aligned SoA expert layout for 16-byte loads, router logits+topk fusion,
+  down+sum fusion. A 512K prompt read is still hours (~4.4 h estimated at 125 W; per-token attention at 512K
   depth: 6 layers x 12.4 ms = 74 ms/token from the bench, so a 512K depth decode is affordable, the prompt is not).
   The Mamba-2 scan stays sequential over the chunk (7.0 us a token a layer = ~0.16 ms/token, ~8 % of the S stage;
   a chunked SSD product form is not warranted). The dense prompt GEMMs use a 16-token tile (4 weight reads per
@@ -96,10 +102,11 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
   -> ` 1161.`; the 4,239-token needle prompt -> ` crimson-heron-4821` (and the same through the prompt GEMM path
   and the grouped MoE path).
 - **40-item GSM8K sanity** (decoded with the GGUF vocabulary; misses are mostly the 256-token budget cutting the
-  chain): two reference streams — decode path (`FNX_C3_PROMPT=0`, the arithmetic anchor): 19/40, md5
-  `4c22e8470842ef567df69cd5b5d155ff`; default fast prompt path (prompt GEMMs + grouped MoE): 15/40, md5
-  `58e6cd527ed7465925a6521449c3da9e`. The prompt path's different accumulation order (~1e-6 logits) flips ~4 of
-  40 greedy chains; both pass the fixed oracle prompts and the 300-token token-equality check.
+  chain): reference streams at the current HEAD (attention v3 + MoE v2, binary `15e5c07e…`): default fast prompt
+  path 18/40, md5 `c0836fd75120c7e40f1fddf19923c2e8`; decode path (`FNX_C3_PROMPT=0`) 15/40, md5
+  `b7e3b48c21c861730cf764d7a231f5c4`. Earlier streams (pre-attention-v3: default 15/40 `58e6cd52…`, decode 19/40
+  `4c22e847…`) changed with the prompt-attention summation order; the MoE v2 kernels are bit-identical (bench
+  checksums; the default path md5 was unchanged between MoE-v2-only and MoE-v2+grow-v2 runs).
 - **NIAH 4K**: `niah.py --lengths 4096 --depths 50 --max-new 64` -> PASS (`5193-NA`); its default max_new 16 only
   fits the model's preamble, not the code.
 - **NIAH 32K**: `niah.py --lengths 32768 --depths 50 --max-new 64` -> PASS (`6690-RK`); with attention v2 prompt
@@ -136,22 +143,23 @@ pre-grouped-default/attention v2).
 
 | cell | value | receipt |
 |---|---|---|
-| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **47.41 tok/s** per-prompt mean on the v3 binary (pooled median 47.07, n=15; medians 49.25 / 47.07 / 45.91); 47.22 on the c4b9e74 binary; 46.50 on 442082b | `c3_perf_125w_a3.out`, `c3_perf_125w_final.out`, `c3_perf_125w.out` |
+| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **48.92 tok/s** per-prompt mean on the MoE-v2 binary (medians 49.06 / 48.86 / 48.84; pooled 48.86, n=15); 47.41 on the v3 binary, 47.22 on c4b9e74, 46.50 on 442082b. G7 is temp 0.8: the host sampling path (131k exp + allocs a token) masks the forward gain; the greedy 8-token step after the 300-token prompt is the clean A/B: 150.1 -> 115.6 ms (-23 %) | `c3_perf_125w_moev2.out`, `c3_perf_125w_a3.out`, `c3_perf_125w_final.out` |
 | decode, short context, 8 greedy tokens | 22.4 ms a token = 44.6 tok/s | `c3_9_async.log` |
 | decode at 4K depth | 24.9 ms a token = 40.2 tok/s (41.0 with grouped MoE default) | `c3_9_async.log`, `c3_9_default.log` |
 | decode at 32K depth (NIAH answer) | **43.8 tok/s** (160 ms / 7 tokens) with attention v2 (13.9 before) | `c3_niah32k_v2.log` |
-| prompt read 4K (4,239-token needle) | **31.06 s** = 7.3 ms a token (136 tok/s); final binary 4,156-token NIAH depths 0/50/100 all PASS, prompt 30.9 s = 134.4 tok/s, decode 54.0 tok/s | `c3_9_default.log`, `c3_niah4k_final.out` |
-| prompt read 16K (NIAH prose, prefill_long, n=3) | **131.5 tok/s** (131.4-131.5), sclk 1284/1254 MHz on the v3 binary; 124.6 on c4b9e74; 123.4 on 442082b | `c3_prefill_long_a3.out`, `c3_prefill_long_final.out`, `c3_prefill_long.out` |
-| prompt read 32K (NIAH prose, prefill_long, n=3) | **127.5 tok/s** (127.3-127.5), sclk 1281/1254 MHz on the v3 binary; 113.8 on c4b9e74; single 32K NIAH cell 127.8 post-v3 | `c3_prefill_long_a3.out`, `c3_prefill_long_final.out`, `c3_niah32k_a3.out` |
-| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 128.0 / 136.4 / 136.1 tok/s on the v3 binary (129.3 / 136.3 / 134.4 on c4b9e74) | `c3_perf_125w_a3.out`, `c3_perf_125w_final.out` |
+| prompt read 4K (4,239-token needle) | **26.07 s** = 162.6 tok/s on the MoE-v2 binary; 31.06 s (136 tok/s) on 442082b; final binary 4,156-token NIAH depths 0/50/100 all PASS (prompt 30.9 s = 134.4 tok/s, decode 54.0 tok/s) | `c3_moe_v2_full.log`, `c3_9_default.log`, `c3_niah4k_final.out` |
+| prompt read 16K (NIAH prose, prefill_long, n=3) | **154.0 tok/s** (154.0-154.2), sclk 1306/1281 MHz on the MoE-v2 binary; 131.5 on the v3 binary; 124.6 on c4b9e74 | `c3_prefill_long_moev2.out`, `c3_prefill_long_a3.out`, `c3_prefill_long_final.out` |
+| prompt read 32K (NIAH prose, prefill_long, n=3) | **148.3 tok/s** (148.3-148.4), sclk 1304/1278 MHz on the MoE-v2 binary; 127.5 on the v3 binary; 113.8 on c4b9e74 | `c3_prefill_long_moev2.out`, `c3_prefill_long_a3.out`, `c3_prefill_long_final.out` |
+| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 150.3 / 161.5 / 160.2 tok/s on the MoE-v2 binary (128.0 / 136.4 / 136.1 on the v3 binary; 129.3 / 136.3 / 134.4 on c4b9e74) | `c3_perf_125w_moev2.out`, `c3_perf_125w_a3.out`, `c3_perf_125w_final.out` |
 | 500-item accuracy, 125 W, fast prompt path | gsm8k **208/500 (41.6 %)** md5 `9bb70197…` (111,758 tok); mmlu **239/500 (47.8 %)** md5 `e189d3e5…` (3,598 tok) | `c3_accuracy_500_default.json`, `c3_11_acc500.log` |
 | 500-item accuracy, 125 W, decode path (`FNX_C3_PROMPT=0`) | gsm8k **212/500 (42.4 %)** md5 `49f7a5de…`; mmlu **242/500 (48.4 %)** md5 `b629971a…` | `c3_accuracy_500_decode.json` |
 | prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
 | load from warm page cache | 38.8 s | `c3_serve_smoke.err` |
 | grouped MoE vs decode-style (per block) | x1.20 @T=32, x1.40 @T=64, x1.74 @T=128 | `c3_moe_grouped_bench_v2.out` |
-| stage table, prompt 64-token chunk (default build: prompt GEMMs, grouped MoE, attention v3, async) | 16k prompt: per token 7.524 ms — S 2.044 (27.2 %) / A 0.614 (8.2 %) / E 4.742 (63.0 %) / add 0.125; 16k prose prompt 120.8 s = 132.3 tok/s; A per chunk 24.1 -> 51.6 ms across 16k (was 24.2 -> 111.4 with v2) | `c3_16k_a3_prof.err` |
+| stage table, prompt 64-token chunk (default build at the MoE-v2 HEAD: prompt GEMMs, grouped MoE grow v2, attention v3, async) | 16k prompt: per token 6.399 ms — S 2.026 (31.7 %) / A 0.608 (9.5 %) / E 3.651 (57.1 %) / add 0.114; 16k prose prompt 107.7 s = 148.4 tok/s; E per chunk 236.9 -> 202.3 ms; A per chunk 24.1 -> 51.6 ms | `c3_16k_moev2b_prof.err` |
+| stage table, prompt 64-token chunk (attention v3, before MoE v2) | 16k prompt: per token 7.524 ms — S 2.044 (27.2 %) / A 0.614 (8.2 %) / E 4.742 (63.0 %) / add 0.125; 16k prose prompt 120.8 s = 132.3 tok/s; A per chunk 24.1 -> 51.6 ms across 16k (was 24.2 -> 111.4) | `c3_16k_a3_prof.err` |
 | stage table, prompt 64-token chunk (attention v2, before t_9d5f19bd) | per token: 300 tok 7.24 ms (S 2.07 / A 0.39 / E 4.66 / add 0.12); 4k 7.31 (S 2.03 / A 0.54 / E 4.62); 16k 7.85 (S 2.04 / A 1.08 / E 4.60 / add 1.7 %); 16k prompt 133.0 s = 127.5 tok/s; attention per chunk 24 -> 111 ms across 16k (MoE and Mamba flat) | `c3_prof_{300,4k,16k}.err` |
-| decode T=1, greedy (prof on) | 15.5 ms/token at 300 ctx; 15.9 at 4k; 18.1 at 16k (S ~4.8-4.9, A 1.5->3.6, E 9.0-9.5) | `c3_prof_{300,4k,16k}.err` |
+| decode T=1, greedy (prof on) | MoE-v2: E 6.0 ms/token at 300 ctx, total 12.3-12.6 ms (S 4.7-4.9, A 1.5, add 0.11-0.16); at 16k avg total 14.59 (E 6.09, S 4.99, A 3.39). Before MoE v2: 15.5 ms/token at 300 ctx; 15.9 at 4k; 18.1 at 16k (E 9.0-9.5) | `c3_11_moev2_gates.log`, `c3_16k_moev2b_prof.err`, `c3_prof_{300,4k,16k}.err` |
 | stage table, 64-token chunk (before grouped default) | S 127-134 ms, A 23.6-25.0 ms, E 370-374 ms, host-add 7.2 ms, total 530-539 ms | `c3_p300_async_prof.err` |
 
 Not measured / not published: 500+500 GSM8K+MMLU at 75 W (measured at 125 W above; the 75 W cap needs root), any
