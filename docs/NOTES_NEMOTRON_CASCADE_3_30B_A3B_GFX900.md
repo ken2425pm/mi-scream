@@ -6,7 +6,7 @@
 | **GPU** | 2 × AMD Radeon Instinct **MI-25** (Vega10, **gfx900**), 16 GB HBM2 each |
 | **Build** | `C3=1 bash build.sh` (host loader check) then `bash engine/tools/build-c3-serve.sh` → `build-gfx900-c3/c3_serve` |
 | **Geometry** | `FNX_C3`: `N=2688, NL=52, NEXP=128, TOPK=6, FF=1856, FF_SH=3712`; Mamba-2 `64 heads x 64 x state 128` / 8 groups / conv 4; NoPE GQA `32 Q / 2 KV / 128` |
-| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (final binary `176b1e74…`, git `c4b9e74`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 landed (`t_9d5f19bd`, binary `b216fb1b…`); open: 512K NIAH + 512K depth decode (hours), 500+500 at 75 W (measured at 125 W: gsm8k 208/500, mmlu 239/500; the 75 W cap needs root) (`t_caa820ae`, `t_f168ae43`). Not merged to `main`, not pushed. |
+| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (final binary `176b1e74…`, git `c4b9e74`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 landed (`t_9d5f19bd`, binary `b216fb1b…`); gates complete except the 512K NIAH / 512K depth decode cell, deferred by Ken 2026-12-29 (`t_f168ae43`); the 75 W cap was waived by Ken 2026-12-29 (the 500+500 gate is the 125 W run: gsm8k 208/500, mmlu 239/500). C3-11 and C3-12 done; not merged to `main`, not pushed. |
 | **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
 ## Geometry (measured from the GGUF header: `gguf_facts.out` beside the plan)
@@ -62,10 +62,11 @@
   The Mamba-2 scan stays sequential over the chunk (7.0 us a token a layer = ~0.16 ms/token, ~8 % of the S stage;
   a chunked SSD product form is not warranted). The dense prompt GEMMs use a 16-token tile (4 weight reads per
   64-token chunk) — the obvious S-stage win is a 32/64-token tile.
-- **Gates not run**: NIAH 512K and the 512K depth decode cell (a 512K prompt read is hours; the depth kernel itself
-  is 12.4 ms a call at n_kv 524288), and the 500+500 GSM8K+MMLU gate at 75 W (the cap needs root; the same gate
-  is measured at 125 W: gsm8k 208/500, mmlu 239/500) — tracked on `t_f168ae43`. NIAH 4K/16K/32K, the 125 W
-  `perf.py` cells, the prefill ladder and the 125 W 500+500 accuracy cells are measured.
+- **Not run (deferred / waived)**: NIAH 512K and the 512K depth decode cell — deferred by Ken (2026-12-29),
+  tracked on `t_f168ae43` (a 512K prompt read was estimated ~4.4 h on the v3 kernel); the 500+500 GSM8K+MMLU
+  gate at 75 W — the 75 W cap was waived by Ken (2026-12-29) and the gate is the 125 W run (gsm8k 208/500, mmlu
+  239/500). Everything else is measured: NIAH 4K/16K/32K, the 125 W `perf.py` cells, the prefill ladder and the
+  125 W 500+500 accuracy cells.
 - **Sampling**: temperature 0 greedy (argmax) and temperature > 0 plain softmax over the vocab with optional
   top_k; top_p/min_p are not implemented. No chat template in the engine (the harness tokenises and feeds ids).
 - **The engine is a two-card build** (`NCARD == 2` assert in `c3_engine.cu`); the split tables admit 2/4/8 cards
@@ -121,16 +122,17 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
   decode path (`FNX_C3_PROMPT=0`) gsm8k **212/500 (42.4 %)** md5 `49f7a5de42c3b09d2520adb29e61eb00`,
   mmlu **242/500 (48.4 %)** md5 `b629971a368afec9532729a6de43266e`, 3,002 s. At 500 items the prompt-path
   accumulation-order delta is ~1 pp (gsm8k -4 items, mmlu -3) — the 15/40 vs 19/40 split on the 40-item subset was
-  noise. references.json lines 398/500, 408/500 are Qwen4's arm-B — not comparable. NOT the 75 W cell (cap needs
-  root).
+  noise. references.json lines 398/500, 408/500 are Qwen4's arm-B — not comparable. Measured at 125 W — Ken
+  waived the 75 W cap (2026-12-29).
 
 ## Measured (caps quoted; every number traces to a receipt beside the plan, `/media/ken/data/scratch/mi-scream-cascade3/ref/`)
 
 Cap: **125 W per card** (the gpu-lease card cap; no lower cap applied in these runs). Final binary:
-`build-gfx900-c3/c3_serve` sha256 `176b1e7428a95ecfe4112c5ebb016031dfa6d4dc4e3a6a50693b912cb26a4e68`, built from code
-`c4b9e74` on `c3/geometry` (worktree `/media/ken/data/scratch/mi-scream-c3`): chunk-64 prompt path, grouped-MoE
-default, attention v2 split-K, async two-card. The 2026-12-28 rows below name the earlier binary `99b70511…`
-(git `442082b`, pre-grouped-default/attention v2) where they were measured on it.
+`build-gfx900-c3/c3_serve` sha256 `b216fb1b113e79a16faa41a38c13568c109b462927b7a6619a5004189d8f851b`, built from code
+`afe14d3` on `c3/geometry` (worktree `/media/ken/data/scratch/mi-scream-c3`): chunk-64 prompt path, grouped-MoE
+default, prompt attention v3 + decode attention v2 split-K, async two-card. Rows below name the earlier binaries
+where they were measured on them: `176b1e74…` (code `c4b9e74`, pre-v3) and `99b70511…` (git `442082b`,
+pre-grouped-default/attention v2).
 
 | cell | value | receipt |
 |---|---|---|

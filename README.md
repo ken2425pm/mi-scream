@@ -80,10 +80,10 @@ measures it, and the row-split geometry has never been validated at its widths �
 at the 27B branch.
 
 **Nemotron Cascade 3 30B-A3B** (`C3=1`, `nemotron_h_moe`, the fourth geometry `FNX_C3`) is **in progress on branch
-`c3/geometry`** — engine, component kernel gates, NIAH 4K/16K/32K PASS, the 125 W standard cells (G7 47.2 tok/s,
-prefill 16K 124.6 / 32K 113.8 tok/s) and the 500+500 GSM8K/MMLU gate (208/500 · 239/500 at 125 W) are measured;
-the 512K NIAH / 512K depth decode cell (hours for the prompt read) and the 75 W cap remain open. Not merged to
-`main`. See
+`c3/geometry`** — engine, component kernel gates, NIAH 4K/16K/32K PASS, prompt attention v3, the 125 W standard
+cells (G7 47.4 tok/s, prefill 16K 131.5 / 32K 127.5 tok/s) and the 500+500 GSM8K/MMLU gate (208/500 · 239/500 at
+125 W) are measured; the 512K NIAH / 512K depth decode cell is deferred (`t_f168ae43`) and the 75 W cap was waived
+by Ken (the gate ran at 125 W). Not merged to `main`. See
 [`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
 
 ## Status
