@@ -106,6 +106,11 @@ struct C3Engine::Impl {
     double d2_minp = 0.05;
     float* d2_snap[NCD] = {nullptr, nullptr};
     size_t d2_snap_bytes = 0;
+    // per-token Mamba state snapshots (stage 5 rollback without a re-forward): 8 tokens x SSM layers
+    bool tok_snap = false;
+    int ssm_ord[NL];
+    float* d2_ssnap[NCD] = {nullptr, nullptr};
+    float* d2_csnap[NCD] = {nullptr, nullptr};
     cudaEvent_t evB[NCD] = {nullptr, nullptr};     // per-card: partial D2H done
     cudaEvent_t evRead[NCD] = {nullptr, nullptr};  // per-card: other card's partial read (H2D) done
     int eos = 11;
@@ -498,7 +503,16 @@ void C3Engine::load(const std::string& path, int max_ctx) {
             for (int l = 0; l < NL; ++l)
                 if (c3_is_ssm(l)) snap += (size_t) NCH * HS * SSM_STATE * 4 + (size_t) C3_MB_CONVCH * 3 * 4;
             im.d2_snap_bytes = snap;
-            for (int c = 0; c < NCD; ++c) im.d2_snap[c] = (float*) dev_alloc(im.card[c].dev, snap);
+            int nssm = 0;
+            for (int l = 0; l < NL; ++l) {
+                im.ssm_ord[l] = -1;
+                if (c3_is_ssm(l)) im.ssm_ord[l] = nssm++;
+            }
+            for (int c = 0; c < NCD; ++c) {
+                im.d2_snap[c] = (float*) dev_alloc(im.card[c].dev, snap);
+                im.d2_ssnap[c] = (float*) dev_alloc(im.card[c].dev, (size_t) nssm * 8 * C3_MB_HEADS * HS * SSM_STATE * 4);
+                im.d2_csnap[c] = (float*) dev_alloc(im.card[c].dev, (size_t) nssm * 8 * C3_MB_CONVCH * 3 * 4);
+            }
         }
         im.d2_on = true;
         std::fprintf(stderr, "c3 engine: dflash2 drafter %s loaded on %d cards (taps %d %d %d %d %d, mask %d)\n", d2p, NCD,
@@ -565,12 +579,18 @@ void C3Engine::forward(float* xh, int pos0, int T) {
     const size_t n = (size_t) T * N;
     if (im.prof) { im.prof_T = T; im.prof_pos0 = pos0; }
     // one block of layer l on one card: the norm input is cd.xn (rmsnorm of cd.x), the partial output is cd.y
-    auto block = [&](Impl::Card& cd, const Impl::L& L, int kind, cudaStream_t s) {
+    auto block = [&](Impl::Card& cd, const Impl::L& L, int kind, cudaStream_t s, int c, int l) {
         if (kind == 0) {
             if (ppd) c3_pgemm16(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0, s);
             else c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, s);
+            float* Sn = nullptr;
+            float* CSn = nullptr;
+            if (im.tok_snap && T <= 8 && im.d2_ssnap[c] && im.ssm_ord[l] >= 0) {
+                Sn = im.d2_ssnap[c] + (size_t) im.ssm_ord[l] * 8 * C3_MB_HEADS * HS * SSM_STATE;
+                CSn = im.d2_csnap[c] + (size_t) im.ssm_ord[l] * 8 * C3_MB_CONVCH * 3;
+            }
             c3_mamba(cd.U, L.convw, L.convb, L.ssmA, L.ssmD, L.ssmDtb, L.ssmNorm, L.S, L.CS, cd.xbc, cd.ypre, cd.mo,
-                     T, im.eps, s);
+                     T, im.eps, s, Sn, CSn);
             if (ppd) c3_pgemm16(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, 0, s);
             else c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, s);
         } else if (kind == 1) {
@@ -650,7 +670,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 cudaStream_t s = cd.st;
                 if (im.d2_on && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
                 c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
-                block(cd, L, kind, s);
+                block(cd, L, kind, s, c, l);
                 if (im.d2_on && l == im.d2_taps[c3d::D2TAPS - 1]) d2_ingest_chunk(c, pos0, s);
                 if (l > 0) cudaStreamWaitEvent(s, im.evRead[1 - c], 0);   // the other card finished reading hy[c] (layer l-1)
                 cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
@@ -698,7 +718,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
                 if (im.d2_on && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
                 c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
-                block(cd, L, kind, s);
+                block(cd, L, kind, s, c, l);
                 if (im.d2_on && l == im.d2_taps[c3d::D2TAPS - 1]) d2_ingest_chunk(c, pos0, s);
                 e = cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
                 if (e != cudaSuccess) throw std::runtime_error(dev_err("y download", e));
@@ -749,6 +769,29 @@ void C3Engine::logits(const float* xrow, std::vector<float>& out) {
 
 
 bool C3Engine::d2_ready() const { return p_->d2_on; }
+
+void C3Engine::tok_snap_en(bool on) { p_->tok_snap = on; }
+
+// restore the Mamba states (S and conv history) to the per-token snapshot idx (after idx+1 tokens of the last
+// snapshot-enabled forward)
+void C3Engine::snap_restore_token(int idx) {
+    Impl& im = *p_;
+    if (!im.d2_on || idx < 0 || idx >= 8) return;
+    for (int c = 0; c < NCD; ++c) {
+        Impl::Card& cd = im.card[c];
+        cudaSetDevice(cd.dev);
+        for (int l = 0; l < NL; ++l) {
+            if (im.ssm_ord[l] < 0) continue;
+            Impl::L& L = cd.l[l];
+            const float* ssrc = im.d2_ssnap[c] + ((size_t) im.ssm_ord[l] * 8 + (size_t) idx) * C3_MB_HEADS * HS * SSM_STATE;
+            const float* csrc = im.d2_csnap[c] + ((size_t) im.ssm_ord[l] * 8 + (size_t) idx) * C3_MB_CONVCH * 3;
+            cudaMemcpyAsync(L.S, ssrc, (size_t) C3_MB_HEADS * HS * SSM_STATE * 4, cudaMemcpyDeviceToDevice, cd.st);
+            cudaMemcpyAsync(L.CS, csrc, (size_t) C3_MB_CONVCH * 3 * 4, cudaMemcpyDeviceToDevice, cd.st);
+        }
+        cudaError_t e = cudaStreamSynchronize(cd.st);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("snap restore", e));
+    }
+}
 
 void C3Engine::logits_multi(const float* xrows, int T, std::vector<float>& out) {
     Impl& im = *p_;

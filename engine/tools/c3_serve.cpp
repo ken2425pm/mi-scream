@@ -205,20 +205,19 @@ int main(int argc, char** argv) {
                             btoks.reserve((size_t) k + 1);
                             btoks.push_back(tok);
                             for (int d : drafts) btoks.push_back(d);
-                            eng.states_save();
+                            eng.tok_snap_en(true);
                             eng.embed(btoks.data(), k + 1, xh.data());
                             eng.forward(xh.data(), pos, k + 1);
+                            eng.tok_snap_en(false);
                             eng.logits_multi(xh.data(), k + 1, lgm);
                             for (int r = 0; r < k; ++r) {
                                 const int c = argmax_row(&lgm[(size_t) r * (size_t) V]);
                                 if (c == drafts[(size_t) r]) ++m; else break;
                             }
                             if (m < k) {
-                                // mismatch at draft m: restore the Mamba states and re-process the accepted prefix
-                                eng.states_restore();
-                                eng.embed(btoks.data(), m + 1, xh.data());
-                                eng.forward(xh.data(), pos, m + 1);
-                                eng.logits_multi(xh.data(), m + 1, lgm);
+                                // mismatch at draft m: roll back the Mamba states to the per-token snapshot after
+                                // anchor + m drafts (index m); lgm row m is the logits at that state
+                                eng.snap_restore_token(m);
                             }
                             sp_accepted += m;
                             lg.assign(lgm.begin() + (size_t) m * (size_t) V, lgm.begin() + (size_t) (m + 1) * (size_t) V);

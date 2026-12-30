@@ -40,6 +40,9 @@ public:
     // snapshot / restore the Mamba-2 states (verify rollback)
     void states_save();
     void states_restore();
+    // per-token Mamba snapshots for the verify rollback (8 tokens): enable around a verify forward, restore index idx
+    void tok_snap_en(bool on);
+    void snap_restore_token(int idx);
 
 private:
     struct Impl;

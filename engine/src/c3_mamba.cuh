@@ -41,7 +41,7 @@ static_assert(HS == 64 && SSM_STATE == 128 && SSM_CONV == 4, "c3 mamba shapes");
 // channel, the token loop inside (T rows a call). CS: [CONVCH][3] f32, oldest first; updated to the last 3 inputs.
 __global__ void __launch_bounds__(256) k_c3_mamba_conv(
         const float* __restrict__ U, const float* __restrict__ cw, const float* __restrict__ cb,
-        float* __restrict__ CS, float* __restrict__ XBC, int T) {
+        float* __restrict__ CS, float* __restrict__ XBC, int T, float* __restrict__ CSn) {
     const int c = (int) blockIdx.x * 256 + (int) threadIdx.x;
     if (c >= C3_MB_CONVCH) return;
     const float w0 = cw[c * 4 + 0], w1 = cw[c * 4 + 1], w2 = cw[c * 4 + 2], w3 = cw[c * 4 + 3];
@@ -52,6 +52,10 @@ __global__ void __launch_bounds__(256) k_c3_mamba_conv(
         const float y = w0 * h0 + w1 * h1 + w2 * h2 + w3 * u + b;
         XBC[(size_t) t * C3_MB_CONVCH + c] = y / (1.0f + expf(-y));
         h0 = h1; h1 = h2; h2 = u;
+        if (CSn) {
+            float* o = CSn + ((size_t) t * C3_MB_CONVCH + c) * 3;
+            o[0] = h0; o[1] = h1; o[2] = h2;
+        }
     }
     CS[c * 3 + 0] = h0; CS[c * 3 + 1] = h1; CS[c * 3 + 2] = h2;
 }
@@ -62,7 +66,7 @@ __global__ void __launch_bounds__(256) k_c3_mamba_conv(
 __global__ void __launch_bounds__(256) k_c3_mamba_scan(
         const float* __restrict__ U, const float* __restrict__ XBC,
         const float* __restrict__ A, const float* __restrict__ D, const float* __restrict__ dtb,
-        float* __restrict__ S, float* __restrict__ Y, int T) {
+        float* __restrict__ S, float* __restrict__ Y, int T, float* __restrict__ Sn) {
     __shared__ float xs[HS];          // x of this head (64)
     __shared__ float Bs[SSM_STATE];   // B of this head's group (128)
     __shared__ float Cs[SSM_STATE];   // C of this head's group (128)
@@ -99,6 +103,11 @@ __global__ void __launch_bounds__(256) k_c3_mamba_scan(
         acc += __shfl_xor_sync(0xffffffffu, acc, 1);   // 4-lane reduce within the 32-lane warp (shim's shuffle is width 32)
         acc += __shfl_xor_sync(0xffffffffu, acc, 2);
         if (js == 0) Y[(size_t) t * C3_MB_X + h * HS + i] = acc + Dh * xs[i];
+        if (Sn) {
+            float* so = Sn + (size_t) t * C3_MB_HEADS * HS * SSM_STATE + (size_t) h * HS * SSM_STATE;
+#pragma unroll
+            for (int k = 0; k < 32; ++k) so[i * SSM_STATE + js * 32 + k] = s[k];
+        }
         __syncthreads();
     }
 #pragma unroll
@@ -144,10 +153,10 @@ __global__ void __launch_bounds__(256) k_c3_mamba_norm(
 // (1e-5). Workspaces: xbc [T][C3_MB_CONVCH], ypre [T][C3_MB_X] (device).
 inline void c3_mamba(const float* U, const float* convw, const float* convb, const float* A, const float* D,
                      const float* dtb, const float* normw, float* S, float* CS, float* xbc, float* ypre, float* out,
-                     int T, float eps, void* st) {
+                     int T, float eps, void* st, float* Sn = nullptr, float* CSn = nullptr) {
     cudaStream_t s = (cudaStream_t) st;
-    k_c3_mamba_conv<<<(C3_MB_CONVCH + 255) / 256, 256, 0, s>>>(U, convw, convb, CS, xbc, T);
-    k_c3_mamba_scan<<<C3_MB_HEADS, 256, 0, s>>>(U, xbc, A, D, dtb, S, ypre, T);
+    k_c3_mamba_conv<<<(C3_MB_CONVCH + 255) / 256, 256, 0, s>>>(U, convw, convb, CS, xbc, T, CSn);
+    k_c3_mamba_scan<<<C3_MB_HEADS, 256, 0, s>>>(U, xbc, A, D, dtb, S, ypre, T, Sn);
     k_c3_mamba_norm<<<dim3((unsigned) T, C3_MB_GROUPS), 256, 0, s>>>(U, ypre, normw, out, T, eps);
 }
 
