@@ -6,7 +6,7 @@
 | **GPU** | 2 × AMD Radeon Instinct **MI-25** (Vega10, **gfx900**), 16 GB HBM2 each |
 | **Build** | `C3=1 bash build.sh` (host loader check) then `bash engine/tools/build-c3-serve.sh` → `build-gfx900-c3/c3_serve` |
 | **Geometry** | `FNX_C3`: `N=2688, NL=52, NEXP=128, TOPK=6, FF=1856, FF_SH=3712`; Mamba-2 `64 heads x 64 x state 128` / 8 groups / conv 4; NoPE GQA `32 Q / 2 KV / 128` |
-| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (stage-3+4 binary `6141366…`, code `06ceab2`; before it stage-2 `7e3057e3…` / `5d0d097`, MoE-v2 `15e5c07e…` / `54bc624`, v3 `b216fb1b…` / `afe14d3`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 (`t_9d5f19bd`) and MoE v2 decode + grouped grow v2 (`t_71b32e2b` stage 1) landed; gates complete except the 512K NIAH / 512K depth decode cell, deferred by Ken 2026-12-29 (`t_f168ae43`); the 75 W cap was waived by Ken 2026-12-29 (the 500+500 gate is the 125 W run: gsm8k 208/500, mmlu 239/500). C3-11 and C3-12 done; not merged to `main`, not pushed. |
+| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (stage-3+4 binary `6141366…`, code `06ceab2`; DFlash2 drafter in scratch build `build-gfx900-c3-d2` binary `11963e0…`, code `93bce81`; before it stage-2 `7e3057e3…` / `5d0d097`, MoE-v2 `15e5c07e…` / `54bc624`, v3 `b216fb1b…` / `afe14d3`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 (`t_9d5f19bd`) and MoE v2 decode + grouped grow v2 (`t_71b32e2b` stage 1) landed; gates complete except the 512K NIAH / 512K depth decode cell, deferred by Ken 2026-12-29 (`t_f168ae43`); the 75 W cap was waived by Ken 2026-12-29 (the 500+500 gate is the 125 W run: gsm8k 208/500, mmlu 239/500). C3-11 and C3-12 done; not merged to `main`, not pushed. |
 | **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
 ## Geometry (measured from the GGUF header: `gguf_facts.out` beside the plan)
@@ -73,6 +73,14 @@
   grouped T=64 6,510 -> 6,139 us) and the device-resident T=1 decode step (pinned staging + cross-device events +
   k_c3_add3; removes the per-layer host sync/upload/add: greedy 67.7 -> 75.4 tok/s, temp 0.8 56.1 -> 62.7, G7
   50.53 -> 61.88, 16k prose prompt 244.7 tok/s, prefill_long 16K 244.5 / 32K 230.2, filler 245.9/267.8/265.2).
+  DFlash2 MTP drafter (t_04818eee, scratch build build-gfx900-c3-d2, FNX_C3_DFLASH2=<drafter gguf> +
+  FNX_C3_SPEC=1, greedy only): Cascade drafter unit (N 2688, 32Q/2KV-128, FF 7168, taps = layer residual at
+  21/28/35/44/50), block + selector walk, verify with per-token Mamba snapshots and decode-identical verify
+  kernels: token-identical to plain decode on 300-token/4k needle/diag/ocean and GSM8K 40 (md5 4210d5d3
+  unchanged); acceptance 85.7 % on the ocean prompt (llama.cpp oracle 90.1 %), 100 % on the 300-token round,
+  28.6 % diag, 3.6 % 4k; decode +7 % on prose (ocean 74.5 -> 79.7 tok/s greedy) but slower on low-acceptance
+  prompts (adaptive fallback not done); standard 125 W cells on the d2 binary within noise (G7 60.47, 16K
+  243.0 / 32K 229.9). Receipt: ref/card_dflash2_receipt.md.
   Next levers: gemv kernels at 60-75 % of the measured streaming ceiling (210-274 vs 360-378 GB/s), cross-card
   hand-off ~35 us/layer (P2P untested), router logits+topk fusion (~20 us/block), moe_sum fold, DFlash2 MTP
   (t_04818eee). A 512K prompt read is still hours (~4.4 h estimated at 125 W; per-token attention at 512K
