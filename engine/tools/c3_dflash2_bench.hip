@@ -108,8 +108,8 @@ int main(int argc, char** argv) {
         CK(cudaMemcpy(htv.data(), d.tv, htv.size() * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(hti.data(), d.ti, hti.size() * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(hgate.data(), d.gout, hgate.size() * 4, cudaMemcpyDeviceToHost));
-        const Tensor* sp = &gm->t("selector_predecessor.weight");
-        const Tensor* sn = &gm->t("selector_successor.weight");
+        const Tensor* sp = &g.t("selector_predecessor.weight");
+        const Tensor* sn = &g.t("selector_successor.weight");
         int prev = 1;   // a seed token for the walk's first <A[prev]>
         std::printf("walk (anchor prev=%d):", prev);
         for (int e = 0; e < D2BLK - 1; ++e) {

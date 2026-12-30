@@ -87,6 +87,7 @@ struct C3Engine::Impl {
     float eps = 1e-5f;
     bool use_prompt = true;   // C3-9 prompt GEMMs for chunks T > 1 (FNX_C3_PROMPT=0 forces the decode path)
     bool use_grouped = true;  // C3-9 warp-per-row grouped MoE expert prompt GEMM (x1.20..x1.74 at T>=32; FNX_C3_GROUPED=0 turns it off)
+    int pp_min = 2;           // smallest T that takes the prompt GEMM path (FNX_C3_PP_MIN; 9 -> verify batches use the decode kernels)
     bool pp_dense = true;     // stage 3 debug: prompt dense GEMMs (FNX_C3_PP_DENSE=0 -> decode gemv for dense)
     bool pp_moe = true;       // stage 3 debug: prompt MoE path (FNX_C3_PP_MOE=0 -> decode c3_moe for the MoE blocks)
     bool dev_resid = true;    // stage 4: T=1 decode keeps x on the device and sums the cards via pinned staging + events
@@ -185,6 +186,7 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     { const char* e_ = std::getenv("FNX_C3_PROF"); im.prof = (e_ && e_[0] == '1'); }
     { const char* e_ = std::getenv("FNX_C3_DEVRES"); if (e_ && e_[0] == '0') im.dev_resid = false; }
     { const char* e_ = std::getenv("FNX_C3_PP_DENSE"); if (e_ && e_[0] == '0') im.pp_dense = false; }
+    { const char* e_ = std::getenv("FNX_C3_PP_MIN"); if (e_ && e_[0]) im.pp_min = std::atoi(e_); }
     { const char* e_ = std::getenv("FNX_C3_PP_MOE"); if (e_ && e_[0] == '0') im.pp_moe = false; }
     im.eos = g.has("tokenizer.ggml.eos_token_id") ? (int) g.i("tokenizer.ggml.eos_token_id") : 11;
     im.tok_embd = g.t("token_embd.weight").data;
@@ -553,7 +555,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
     Impl& im = *p_;
     if (T <= 0 || T > C3Engine::PROMPT_CHUNK) throw std::runtime_error("c3 engine: forward T out of range");
     if (pos0 < 0 || pos0 + T > im.max_ctx) throw std::runtime_error("c3 engine: position past max_ctx");
-    const bool pp = im.use_prompt && T > 1;   // C3-9 prompt GEMMs (dense projections, router logits, shared expert)
+    const bool pp = im.use_prompt && T > 1 && T >= im.pp_min;   // C3-9 prompt GEMMs (dense projections, router logits, shared expert)
     const bool ppd = pp && im.pp_dense;       // dense projections on the prompt GEMM path
     const bool ppm = pp && im.pp_moe;          // MoE block on the prompt path
     const size_t nbytes = (size_t) T * N * 4;
