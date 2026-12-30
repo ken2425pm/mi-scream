@@ -350,6 +350,28 @@ int main(int argc, char** argv) {
     const double t1 = time_it(1, iters), t16 = time_it(16, iters / 4 + 1);
     std::printf("MoE block call: T=1 %.2f us, T=16 %.2f us (%.2f us a token at 16)\n", t1, t16, t16 / 16);
     std::printf("per token: 23 MoE blocks x %.2f us (T=1) = %.2f ms\n", t1, 23 * t1 / 1000.0);
+    // per-kernel breakdown at T=1 (each launch timed alone, 50 launches)
+    {
+        c3_moe(w, ws, d_x, d_y, 1, 0);
+        CK(cudaDeviceSynchronize());
+#define C3MK(label, call) do { \
+            cudaEvent_t a_, b_; CK(cudaEventCreate(&a_)); CK(cudaEventCreate(&b_)); \
+            for (int q_ = 0; q_ < 5; ++q_) { call; } CK(cudaDeviceSynchronize()); \
+            CK(cudaEventRecord(a_)); for (int q_ = 0; q_ < 50; ++q_) { call; } CK(cudaEventRecord(b_)); \
+            CK(cudaEventSynchronize(b_)); float ms_ = 0; CK(cudaEventElapsedTime(&ms_, a_, b_)); \
+            CK(cudaEventDestroy(a_)); CK(cudaEventDestroy(b_)); \
+            std::printf("  kernel %-16s %8.2f us a launch\n", label, ms_ * 1000.0 / 50); } while (0)
+        C3MK("router_logits", (k_c3_router_logits<<<dim3(NEXP, 1), 256, 0, 0>>>(w.router, d_x, ws.logits, 1)));
+        C3MK("router_topk", (k_c3_router_topk<<<1, 128, 0, 0>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, 1)));
+        C3MK("up_q5_1", (k_c3_gemv_q5_1<<<dim3(C3_MO_FF, 1, TOPK), 32, 0, 0>>>(w.up, ws.expert_up_stride, ws.sel, d_x, ws.up_out, C3_MO_FF, N, 1, 0)));
+        C3MK("relu2_up", (k_c3_relu2<<<(unsigned) ((TOPK * (size_t) C3_MO_FF + 255) / 256), 256, 0, 0>>>(ws.up_out, (size_t) TOPK * C3_MO_FF)));
+        C3MK("down_q8_0", (k_c3_gemv_q8_0<<<dim3(N, 1, TOPK), 32, 0, 0>>>(w.down, ws.expert_dn_stride, ws.sel, ws.up_out, ws.dn_out, N, C3_MO_FF, 1, 1)));
+        C3MK("sh_up_q8_0", (k_c3_gemv_q8_0<<<dim3(C3_MO_SH, 1, 1), 32, 0, 0>>>(w.sh_up, 0, nullptr, d_x, ws.sh_up_out, C3_MO_SH, N, 1, 0)));
+        C3MK("relu2_sh", (k_c3_relu2<<<(unsigned) (((size_t) C3_MO_SH + 255) / 256), 256, 0, 0>>>(ws.sh_up_out, (size_t) C3_MO_SH)));
+        C3MK("sh_down_q8_0", (k_c3_gemv_q8_0<<<dim3(N, 1, 1), 32, 0, 0>>>(w.sh_down, 0, nullptr, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, 1, 0)));
+        C3MK("moe_sum", (k_c3_moe_sum<<<dim3((N + 255) / 256, 1), 256, 0, 0>>>(ws.wt, ws.dn_out, ws.sh_out, d_y, 1)));
+#undef C3MK
+    }
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }
