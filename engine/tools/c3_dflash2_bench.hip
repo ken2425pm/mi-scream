@@ -12,6 +12,7 @@
 
 using namespace fnx;
 using namespace fnx::c3d;
+#include "c3_dflash2_ref.inc"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
     std::fprintf(stderr, "c3_dflash2_bench: %s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); std::exit(1); } } while (0)
@@ -189,6 +190,14 @@ int main(int argc, char** argv) {
         if (std::memcmp(&y1[i], &y2[i], 4) != 0) { ++nbad; worst = std::max(worst, std::abs(y1[i] - y2[i])); }
     std::printf("block (T=%d anchor + %d mask, P=%d): hid chk %016llx, repeat mismatches %d (%.3e)\n", D2BLK, D2BLK - 1, CT,
                 (unsigned long long) fnv(y1.data(), y1.size()), nbad, worst);
+    // double-precision host reference for block row 1 (hid row 0)
+    const std::vector<double> href = h_ref_hid1(g, CT, htap, hemp, conf.eps, conf.rope_base);
+    double worst_e = 0.0, refmax = 0.0;
+    for (int i = 0; i < N; ++i) refmax = std::max(refmax, std::abs(href[(size_t) i]));
+    for (int i = 0; i < N; ++i) worst_e = std::max(worst_e, std::abs((double) y1[(size_t) i] - href[(size_t) i]));
+    const double rel = worst_e / std::max(refmax, 1e-30);
+    std::printf("hid row1 vs fp64 host ref: max abs %.3e, rel %.3e (refmax %.2f) -> %s\n", worst_e, rel, refmax, rel <= 2e-3 ? "PASS" : "FAIL");
+    const bool ref_ok = rel <= 2e-3;
     // finite check
     int nnan = 0;
     for (float v : y1) if (!std::isfinite(v)) ++nnan;
@@ -202,6 +211,6 @@ int main(int argc, char** argv) {
     CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
     float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
     std::printf("block pass: %.2f us a block (incl the ingest of %d context rows), %d iters\n", ms * 1000.0 / iters, CT, iters);
-    std::printf("RESULT: %s\n", (nnan == 0 && nbad == 0) ? "PASS" : "FAIL");
-    return (nnan == 0 && nbad == 0) ? 0 : 1;
+    std::printf("RESULT: %s\n", (nnan == 0 && nbad == 0 && ref_ok) ? "PASS" : "FAIL");
+    return (nnan == 0 && nbad == 0 && ref_ok) ? 0 : 1;
 }
