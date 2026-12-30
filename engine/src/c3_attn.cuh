@@ -298,6 +298,25 @@ inline void c3_attn2(const float* q, const float* kf, const float* vf, int8_t* K
     k_c3_attn_merge<<<dim3((unsigned) T, C3_AT_HEADS), 128, 0, s>>>(work, out, T, split);
 }
 
+// verify-batch call (t_04818eee): kv write for T rows, then the T=1 decode attention (split-K decode + merge) once
+// per row at its own position — per-row arithmetic identical to the single-token decode step (byte-identical tokens)
+inline void c3_attn2_rows(const float* q, const float* kf, const float* vf, int8_t* K, uint16_t* KS, int8_t* V,
+                          uint16_t* VS, float* work, float* out, int pos0, int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    k_c3_kv_write<<<dim3((unsigned) T, 2), 128, 0, s>>>(kf, vf, K, KS, V, VS, pos0, T);
+    for (int r = 0; r < T; ++r) {
+        const int nkv = pos0 + r + 1;
+        int split = 128 / C3_AT_HEADS;
+        if (split < 1) split = 1;
+        if (split > C3_AT_SPLIT) split = C3_AT_SPLIT;
+        const int cap = nkv / 256;
+        if (split > cap) split = cap < 1 ? 1 : cap;
+        k_c3_attn_decode2<<<dim3(1, C3_AT_HEADS, (unsigned) split), 256, 0, s>>>(
+            q + (size_t) r * C3_AT_QW, K, KS, V, VS, work, pos0 + r, 1, split);
+        k_c3_attn_merge<<<dim3(1, C3_AT_HEADS), 128, 0, s>>>(work, out + (size_t) r * C3_AT_QW, 1, split);
+    }
+}
+
 // ---- t_9d5f19bd: query-tiled prompt attention (v3) --------------------------------------------------------------
 // Flash-style tile for prompt chunks: a block owns ONE head and a tile of TQ query rows (tokens); the K rows of a
 // 32-key tile are staged in shared as [32][132] f32 (dequantized once, padded row stride 132 floats = 528 B =
