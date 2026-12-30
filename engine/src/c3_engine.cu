@@ -86,6 +86,11 @@ struct C3Engine::Impl {
     float eps = 1e-5f;
     bool use_prompt = true;   // C3-9 prompt GEMMs for chunks T > 1 (FNX_C3_PROMPT=0 forces the decode path)
     bool use_grouped = true;  // C3-9 warp-per-row grouped MoE expert prompt GEMM (x1.20..x1.74 at T>=32; FNX_C3_GROUPED=0 turns it off)
+    bool pp_dense = true;     // stage 3 debug: prompt dense GEMMs (FNX_C3_PP_DENSE=0 -> decode gemv for dense)
+    bool pp_moe = true;       // stage 3 debug: prompt MoE path (FNX_C3_PP_MOE=0 -> decode c3_moe for the MoE blocks)
+    bool dev_resid = true;    // stage 4: T=1 decode keeps x on the device and sums the cards via pinned staging + events
+    cudaEvent_t evB[NCD] = {nullptr, nullptr};     // per-card: partial D2H done
+    cudaEvent_t evRead[NCD] = {nullptr, nullptr};  // per-card: other card's partial read (H2D) done
     int eos = 11;
     int vocab_size = 131072;
     std::unique_ptr<Gguf> g;                 // keeps the mapping alive (token_embd stays host-side)
@@ -121,7 +126,7 @@ struct C3Engine::Impl {
         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
         L l[NL];
         // workspaces (MAXT rows)
-        float *x = nullptr, *xn = nullptr, *y = nullptr;
+        float *x = nullptr, *xn = nullptr, *y = nullptr, *yo = nullptr;
         float *U = nullptr, *xbc = nullptr, *ypre = nullptr, *mo = nullptr;
         float *q = nullptr, *kf = nullptr, *vf = nullptr, *ao = nullptr;
         float *rlog = nullptr, *rprob = nullptr, *rwt = nullptr;
@@ -162,6 +167,9 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     { const char* e_ = std::getenv("FNX_C3_PROMPT"); im.use_prompt = !(e_ && e_[0] == '0' && e_[1] == 0); }
     { const char* e_ = std::getenv("FNX_C3_GROUPED"); im.use_grouped = !(e_ && e_[0] == '0' && e_[1] == 0); }   // warp-body grouped MoE is the default for prompt chunks (x1.40 @T=64); FNX_C3_GROUPED=0 disables
     { const char* e_ = std::getenv("FNX_C3_PROF"); im.prof = (e_ && e_[0] == '1'); }
+    { const char* e_ = std::getenv("FNX_C3_DEVRES"); if (e_ && e_[0] == '0') im.dev_resid = false; }
+    { const char* e_ = std::getenv("FNX_C3_PP_DENSE"); if (e_ && e_[0] == '0') im.pp_dense = false; }
+    { const char* e_ = std::getenv("FNX_C3_PP_MOE"); if (e_ && e_[0] == '0') im.pp_moe = false; }
     im.eos = g.has("tokenizer.ggml.eos_token_id") ? (int) g.i("tokenizer.ggml.eos_token_id") : 11;
     im.tok_embd = g.t("token_embd.weight").data;
     im.vocab_size = (int) g.t("token_embd.weight").ne[1];
@@ -191,6 +199,10 @@ void C3Engine::load(const std::string& path, int max_ctx) {
             if (e != cudaSuccess) throw std::runtime_error(dev_err("event create", e));
             e = cudaEventCreateWithFlags(&cd.ev1, cudaEventDisableTiming);
             if (e != cudaSuccess) throw std::runtime_error(dev_err("event create", e));
+            e = cudaEventCreateWithFlags(&im.evB[c], cudaEventDisableTiming);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("event evB create", e));
+            e = cudaEventCreateWithFlags(&im.evRead[c], cudaEventDisableTiming);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("event evRead create", e));
         }
         im.hb[c].assign((size_t) C3Engine::PROMPT_CHUNK * N, 0.0f);   // [T][N] partial downloads (chunk-sized)
         auto up = [&](const void* src, size_t bytes) -> const uint8_t* { return dev_copy(cd.dev, src, bytes); };
@@ -298,13 +310,18 @@ void C3Engine::load(const std::string& path, int max_ctx) {
                 const size_t urow = ue.row_bytes();   // 84 * 22
                 const int nb = N / 32;
                 const int ffh = C3_MO_FF;             // 928
-                std::vector<uint8_t> ust((size_t) NEXP * ffh * nb * 24);
+                // repacked Q5_1 in the SoA expert-row layout (t_71b32e2b stage 3: chunk-of-32 blocks, aligned pieces)
+                std::vector<uint8_t> ust((size_t) NEXP * ffh * C3_MO_UP_ROW_SOA);
                 for (int e = 0; e < NEXP; ++e) {
                     const uint8_t* base = ue.data + (size_t) e * FF * urow + (size_t) (c * ffh) * urow;
-                    for (int r = 0; r < ffh; ++r)
-                        for (int k = 0; k < nb; ++k)
-                            c3_q5_0_block_to_q5_1(base + (size_t) r * urow + (size_t) k * 22,
-                                                  ust.data() + ((size_t) e * ffh + r) * nb * 24 + (size_t) k * 24);
+                    for (int r = 0; r < ffh; ++r) {
+                        uint8_t* orow = ust.data() + ((size_t) e * ffh + r) * C3_MO_UP_ROW_SOA;
+                        for (int k = 0; k < nb; ++k) {
+                            uint8_t blk[24];
+                            c3_q5_0_block_to_q5_1(base + (size_t) r * urow + (size_t) k * 22, blk);
+                            c3_soa_q5_put(orow, nb, k, blk);
+                        }
+                    }
                 }
                 L.upExps = up(ust.data(), ust.size());
                 // ffn_down_exps [FF, N, NEXP] Q5_0 or Q8_0: per expert this card's 928 input columns,
@@ -314,39 +331,65 @@ void C3Engine::load(const std::string& path, int max_ctx) {
                 if (de.type == T_Q5_0) {
                     const int sblk = C3_MO_FF / 32;   // 29
                     const size_t offb = (size_t) c * sblk * 22;
-                    std::vector<uint8_t> dst((size_t) NEXP * N * sblk * 24);
+                    std::vector<uint8_t> dst((size_t) NEXP * N * C3_MO_DN_ROW_Q5_SOA);
                     for (int e = 0; e < NEXP; ++e) {
                         const uint8_t* ebk = de.data + (size_t) e * N * drow + offb;
-                        uint8_t* ob = dst.data() + (size_t) e * N * sblk * 24;
                         for (int r = 0; r < N; ++r) {
                             const uint8_t* rb = ebk + (size_t) r * drow;
-                            for (int k = 0; k < sblk; ++k)
-                                c3_q5_0_block_to_q5_1(rb + (size_t) k * 22, ob + (size_t) r * sblk * 24 + (size_t) k * 24);
+                            uint8_t* orow = dst.data() + ((size_t) e * N + r) * C3_MO_DN_ROW_Q5_SOA;
+                            for (int k = 0; k < sblk; ++k) {
+                                uint8_t blk[24];
+                                c3_q5_0_block_to_q5_1(rb + (size_t) k * 22, blk);
+                                c3_soa_q5_put(orow, sblk, k, blk);
+                            }
                         }
                     }
                     L.downExps = up(dst.data(), dst.size());
                     L.downType = T_Q5_1;
-                    L.downRow = (size_t) sblk * 24;
+                    L.downRow = (size_t) C3_MO_DN_ROW_Q5_SOA;
                 } else {
                     const size_t sl = slice_bytes(T_Q8_0, C3_MO_FF);   // 29 * 34 = 986
-                    std::vector<uint8_t> dst((size_t) NEXP * N * sl);
+                    const int sblk = C3_MO_FF / 32;
+                    std::vector<uint8_t> dst((size_t) NEXP * N * C3_MO_DN_ROW_Q8_SOA);
                     for (int e = 0; e < NEXP; ++e) {
                         const uint8_t* ebk = de.data + (size_t) e * N * drow + (size_t) c * sl;
-                        uint8_t* ob = dst.data() + (size_t) e * N * sl;
-                        for (int r = 0; r < N; ++r) std::memcpy(ob + (size_t) r * sl, ebk + (size_t) r * drow, sl);
+                        for (int r = 0; r < N; ++r) {
+                            const uint8_t* rb = ebk + (size_t) r * drow;
+                            uint8_t* orow = dst.data() + ((size_t) e * N + r) * C3_MO_DN_ROW_Q8_SOA;
+                            for (int k = 0; k < sblk; ++k) c3_soa_q8_put(orow, sblk, k, rb + (size_t) k * 34);
+                        }
                     }
                     L.downExps = up(dst.data(), dst.size());
                     L.downType = T_Q8_0;
-                    L.downRow = sl;
+                    L.downRow = (size_t) C3_MO_DN_ROW_Q8_SOA;
                 }
                 L.downExpStride = (size_t) N * L.downRow;
                 // shared expert Q8_0: up rows [c*1856, +1856); down input columns [c*1856, +1856) compacted
                 const Tensor& su = g.t(b + "ffn_up_shexp.weight");
-                L.shUp = up(su.data + (size_t) (c * C3_MO_SH) * su.row_bytes(), (size_t) C3_MO_SH * su.row_bytes());
+                {
+                    const int nb_sh = N / 32;
+                    const size_t srow = su.row_bytes();
+                    std::vector<uint8_t> ss((size_t) C3_MO_SH * C3_MO_SHUP_ROW_SOA);
+                    for (int r = 0; r < C3_MO_SH; ++r) {
+                        const uint8_t* src = su.data + (size_t) (c * C3_MO_SH + r) * srow;
+                        uint8_t* orow = ss.data() + (size_t) r * C3_MO_SHUP_ROW_SOA;
+                        for (int k = 0; k < nb_sh; ++k) c3_soa_q8_put(orow, nb_sh, k, src + (size_t) k * 34);
+                    }
+                    L.shUp = up(ss.data(), ss.size());
+                }
                 const Tensor& sd = g.t(b + "ffn_down_shexp.weight");
                 const size_t sl = slice_bytes(T_Q8_0, C3_MO_SH);   // 58 * 34 = 1972
-                std::vector<uint8_t> sc = cols_copy(sd.data, N, sd.row_bytes(), (size_t) c * sl, sl);
-                L.shDown = up(sc.data(), sc.size());
+                {
+                    const int nbs = C3_MO_SH / 32;
+                    const size_t drow2 = sd.row_bytes();
+                    std::vector<uint8_t> sc((size_t) N * C3_MO_SHDN_ROW_SOA);
+                    for (int r = 0; r < N; ++r) {
+                        const uint8_t* src = sd.data + (size_t) r * drow2 + (size_t) c * sl;
+                        uint8_t* orow = sc.data() + (size_t) r * C3_MO_SHDN_ROW_SOA;
+                        for (int k = 0; k < nbs; ++k) c3_soa_q8_put(orow, nbs, k, src + (size_t) k * 34);
+                    }
+                    L.shDown = up(sc.data(), sc.size());
+                }
             }
         }
         // output head [N, 131072] Q8_0: this card's vocabulary rows [c*65536, +65536)
@@ -360,6 +403,7 @@ void C3Engine::load(const std::string& path, int max_ctx) {
         cd.x = (float*) dev_alloc(cd.dev, t * N * 4);
         cd.xn = (float*) dev_alloc(cd.dev, t * N * 4);
         cd.y = (float*) dev_alloc(cd.dev, t * N * 4);
+        cd.yo = (float*) dev_alloc(cd.dev, t * N * 4);   // the other card's partial (stage 4 device sum)
         cd.U = (float*) dev_alloc(cd.dev, t * C3_MB_DPROJ * 4);
         cd.xbc = (float*) dev_alloc(cd.dev, t * C3_MB_CONVCH * 4);
         cd.ypre = (float*) dev_alloc(cd.dev, t * C3_MB_X * 4);
@@ -425,6 +469,14 @@ void C3Engine::embed(const int* ids, int T, float* xh) const {
 }
 
 namespace {
+// decode device-resident residual: x += (y_own + y_other)  (t_71b32e2b stage 4; same float association as the host add)
+__global__ void k_c3_add3(float* __restrict__ x, const float* __restrict__ y0, const float* __restrict__ y1, int n) {
+    const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (i < n) {
+        const float t = y0[i] + y1[i];
+        x[i] += t;
+    }
+}
 double c3_now_ms() {
     return (double) std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count() / 1000.0;
@@ -436,85 +488,145 @@ void C3Engine::forward(float* xh, int pos0, int T) {
     if (T <= 0 || T > C3Engine::PROMPT_CHUNK) throw std::runtime_error("c3 engine: forward T out of range");
     if (pos0 < 0 || pos0 + T > im.max_ctx) throw std::runtime_error("c3 engine: position past max_ctx");
     const bool pp = im.use_prompt && T > 1;   // C3-9 prompt GEMMs (dense projections, router logits, shared expert)
+    const bool ppd = pp && im.pp_dense;       // dense projections on the prompt GEMM path
+    const bool ppm = pp && im.pp_moe;          // MoE block on the prompt path
     const size_t nbytes = (size_t) T * N * 4;
     const size_t n = (size_t) T * N;
     if (im.prof) { im.prof_T = T; im.prof_pos0 = pos0; }
-    for (int l = 0; l < NL; ++l) {
-        std::memcpy(im.hx, xh, nbytes);   // pinned staging for the upload
-        const int kind = c3_is_ssm(l) ? 0 : (c3_is_attn(l) ? 1 : 2);
-        const double t0 = im.prof ? c3_now_ms() : 0.0;
-        // enqueue both cards (each on its own stream), then sync once: the cards work concurrently
+    // one block of layer l on one card: the norm input is cd.xn (rmsnorm of cd.x), the partial output is cd.y
+    auto block = [&](Impl::Card& cd, const Impl::L& L, int kind, cudaStream_t s) {
+        if (kind == 0) {
+            if (ppd) c3_pgemm16(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0, s);
+            else c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, s);
+            c3_mamba(cd.U, L.convw, L.convb, L.ssmA, L.ssmD, L.ssmDtb, L.ssmNorm, L.S, L.CS, cd.xbc, cd.ypre, cd.mo,
+                     T, im.eps, s);
+            if (ppd) c3_pgemm16(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, 0, s);
+            else c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, s);
+        } else if (kind == 1) {
+            if (ppd) {
+                c3_pgemm16(L.attnQType, L.attnQ, L.attnQRow, 2048, N, cd.xn, cd.q, T, 0, s);
+                c3_pgemm16(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 128, N, cd.xn, cd.kf, T, 0, s);
+                c3_pgemm16(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 128, N, cd.xn, cd.vf, T, 0, s);
+            } else {
+                c3_dense_gemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q, T, s);
+                c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, s);
+                c3_dense_gemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf, T, s);
+            }
+            if (T > 1) c3_attn3(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.ao, pos0, T, s);
+            else c3_attn2(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.attn_work, cd.ao, pos0, T, s);
+            if (ppd) c3_pgemm16(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, 0, s);
+            else c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, s);
+        } else {
+            C3MoeW mw;
+            mw.router = L.gateInp;
+            mw.bias = L.expBias;
+            mw.up = L.upExps;
+            mw.down = L.downExps;
+            mw.down_type = L.downType;
+            mw.down_row_bytes = L.downRow;
+            mw.sh_up = L.shUp;
+            mw.sh_down = L.shDown;
+            C3MoeWs mws;
+            mws.logits = cd.rlog;
+            mws.probs = cd.rprob;
+            mws.sel = cd.rsel;
+            mws.wt = cd.rwt;
+            mws.up_out = cd.upout;
+            mws.dn_out = cd.dnout;
+            mws.sh_up_out = cd.shuout;
+            mws.sh_out = cd.shout;
+            mws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW_SOA;
+            mws.expert_dn_stride = L.downExpStride;
+            if (ppm && im.use_grouped) c3_moe_prompt_grouped_w(mw, mws, cd.g, cd.xn, cd.y, T, s);   // warp-per-row grouped body
+            else if (ppm) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, s);
+            else c3_moe(mw, mws, cd.xn, cd.y, T, s, (void*) cd.st2, (void*) cd.ev0, (void*) cd.ev1);
+        }
+    };
+    const bool devres = im.dev_resid && T == 1 && NCD == 2;
+    if (devres) {
+        // stage 4 decode: x stays on the device; per layer the two cards hand their partial through pinned staging with
+        // cross-device events (no host sync between layers); x += (own + other) on both cards, same association as the
+        // host add, so both cards keep bit-identical x and the outputs equal the host-add path.
         for (int c = 0; c < NCD; ++c) {
             Impl::Card& cd = im.card[c];
-            const Impl::L& L = cd.l[l];
             cudaSetDevice(cd.dev);
-            cudaStream_t s = cd.st;
-            cudaError_t e = cudaMemcpyAsync(cd.x, im.hx, nbytes, cudaMemcpyHostToDevice, s);
+            cudaError_t e = cudaMemcpyAsync(cd.x, xh, nbytes, cudaMemcpyHostToDevice, cd.st);
             if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
-            c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
-            if (kind == 0) {
-                if (pp) c3_pgemm16(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0, s);
-                else c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, s);
-                c3_mamba(cd.U, L.convw, L.convb, L.ssmA, L.ssmD, L.ssmDtb, L.ssmNorm, L.S, L.CS, cd.xbc, cd.ypre,
-                         cd.mo, T, im.eps, s);
-                if (pp) c3_pgemm16(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, 0, s);
-                else c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, s);
-            } else if (kind == 1) {
-                if (pp) {
-                    c3_pgemm16(L.attnQType, L.attnQ, L.attnQRow, 2048, N, cd.xn, cd.q, T, 0, s);
-                    c3_pgemm16(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 128, N, cd.xn, cd.kf, T, 0, s);
-                    c3_pgemm16(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 128, N, cd.xn, cd.vf, T, 0, s);
-                } else {
-                    c3_dense_gemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q, T, s);
-                    c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, s);
-                    c3_dense_gemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf, T, s);
-                }
-                if (T > 1) c3_attn3(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.ao, pos0, T, s);
-                else c3_attn2(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.attn_work, cd.ao, pos0, T, s);
-                if (pp) c3_pgemm16(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, 0, s);
-                else c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, s);
-            } else {
-                C3MoeW mw;
-                mw.router = L.gateInp;
-                mw.bias = L.expBias;
-                mw.up = L.upExps;
-                mw.down = L.downExps;
-                mw.down_type = L.downType;
-                mw.down_row_bytes = L.downRow;
-                mw.sh_up = L.shUp;
-                mw.sh_down = L.shDown;
-                C3MoeWs mws;
-                mws.logits = cd.rlog;
-                mws.probs = cd.rprob;
-                mws.sel = cd.rsel;
-                mws.wt = cd.rwt;
-                mws.up_out = cd.upout;
-                mws.dn_out = cd.dnout;
-                mws.sh_up_out = cd.shuout;
-                mws.sh_out = cd.shout;
-                mws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW;
-                mws.expert_dn_stride = L.downExpStride;
-                if (pp && im.use_grouped) c3_moe_prompt_grouped_w(mw, mws, cd.g, cd.xn, cd.y, T, s);   // warp-per-row grouped body
-                else if (pp) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, s);
-                else c3_moe(mw, mws, cd.xn, cd.y, T, s, (void*) cd.st2, (void*) cd.ev0, (void*) cd.ev1);
+        }
+        for (int l = 0; l < NL; ++l) {
+            const int kind = c3_is_ssm(l) ? 0 : (c3_is_attn(l) ? 1 : 2);
+            const double t0 = im.prof ? c3_now_ms() : 0.0;
+            for (int c = 0; c < NCD; ++c) {   // compute the block, hand the partial to the host staging buffer
+                Impl::Card& cd = im.card[c];
+                const Impl::L& L = cd.l[l];
+                cudaSetDevice(cd.dev);
+                cudaStream_t s = cd.st;
+                c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
+                block(cd, L, kind, s);
+                if (l > 0) cudaStreamWaitEvent(s, im.evRead[1 - c], 0);   // the other card finished reading hy[c] (layer l-1)
+                cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
+                cudaEventRecord(im.evB[c], s);
             }
-            e = cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
-            if (e != cudaSuccess) throw std::runtime_error(dev_err("y download", e));
+            for (int c = 0; c < NCD; ++c) {   // x += y_own + y_other on the device
+                Impl::Card& cd = im.card[c];
+                cudaSetDevice(cd.dev);
+                cudaStream_t s = cd.st;
+                cudaStreamWaitEvent(s, im.evB[1 - c], 0);
+                cudaMemcpyAsync(cd.yo, im.hy[1 - c], nbytes, cudaMemcpyHostToDevice, s);
+                cudaEventRecord(im.evRead[c], s);
+                k_c3_add3<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(cd.x, cd.y, cd.yo, (int) n);
+            }
+            if (im.prof) {   // profiling syncs the layer, so the time is true per-layer wall (device + hand-off)
+                for (int c = 0; c < NCD; ++c) {
+                    cudaSetDevice(im.card[c].dev);
+                    cudaStreamSynchronize(im.card[c].st);
+                }
+                im.prof_ms[kind] += c3_now_ms() - t0;
+                im.prof_n[kind] += 1;
+            }
         }
         for (int c = 0; c < NCD; ++c) {
-            cudaSetDevice(im.card[c].dev);
-            cudaError_t e = cudaStreamSynchronize(im.card[c].st);
+            Impl::Card& cd = im.card[c];
+            cudaSetDevice(cd.dev);
+            cudaError_t e = cudaStreamSynchronize(cd.st);
             if (e != cudaSuccess) throw std::runtime_error(dev_err("block sync", e));
         }
-        const double t1 = im.prof ? c3_now_ms() : 0.0;
-        const float* p0 = im.hy[0];
-        const float* p1 = im.hy[1];
-        for (size_t i = 0; i < n; ++i) xh[i] += p0[i] + p1[i];
-        if (im.prof) {
-            im.prof_ms[kind] += t1 - t0;
-            im.prof_n[kind] += 1;
-            im.prof_ms[3] += c3_now_ms() - t1;
-            im.prof_n[3] += 1;
+        cudaSetDevice(im.card[0].dev);
+        cudaError_t e = cudaMemcpy(xh, im.card[0].x, nbytes, cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("x download", e));
+    } else {
+        for (int l = 0; l < NL; ++l) {
+            std::memcpy(im.hx, xh, nbytes);   // pinned staging for the upload
+            const int kind = c3_is_ssm(l) ? 0 : (c3_is_attn(l) ? 1 : 2);
+            const double t0 = im.prof ? c3_now_ms() : 0.0;
+            // enqueue both cards (each on its own stream), then sync once: the cards work concurrently
+            for (int c = 0; c < NCD; ++c) {
+                Impl::Card& cd = im.card[c];
+                const Impl::L& L = cd.l[l];
+                cudaSetDevice(cd.dev);
+                cudaStream_t s = cd.st;
+                cudaError_t e = cudaMemcpyAsync(cd.x, im.hx, nbytes, cudaMemcpyHostToDevice, s);
+                if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
+                c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
+                block(cd, L, kind, s);
+                e = cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
+                if (e != cudaSuccess) throw std::runtime_error(dev_err("y download", e));
+            }
+            for (int c = 0; c < NCD; ++c) {
+                cudaSetDevice(im.card[c].dev);
+                cudaError_t e = cudaStreamSynchronize(im.card[c].st);
+                if (e != cudaSuccess) throw std::runtime_error(dev_err("block sync", e));
+            }
+            const double t1 = im.prof ? c3_now_ms() : 0.0;
+            const float* p0 = im.hy[0];
+            const float* p1 = im.hy[1];
+            for (size_t i = 0; i < n; ++i) xh[i] += p0[i] + p1[i];
+            if (im.prof) {
+                im.prof_ms[kind] += t1 - t0;
+                im.prof_n[kind] += 1;
+                im.prof_ms[3] += c3_now_ms() - t1;
+                im.prof_n[3] += 1;
+            }
         }
     }
     if (im.prof) {

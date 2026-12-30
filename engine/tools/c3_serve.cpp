@@ -165,6 +165,14 @@ int main(int argc, char** argv) {
                 std::vector<float> lg;
                 eng.logits(xh.data() + (size_t) (lastT - 1) * fnx::N, lg);
                 const double td = now_ms();
+                if (std::getenv("FNX_C3_LOGITS")) {
+                    std::vector<std::pair<float,int>> tv;
+                    for (int i = 0; i < (int) lg.size(); ++i) tv.push_back({lg[i], i});
+                    std::partial_sort(tv.begin(), tv.begin() + 5, tv.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                    std::fprintf(stderr, "top5:");
+                    for (int k = 0; k < 5; ++k) std::fprintf(stderr, " %d=%.6f", tv[k].second, tv[k].first);
+                    std::fprintf(stderr, "\n");
+                }
                 int generated = 0;
                 std::string finish = "length";
                 int tok = pick_token(lg, temp, seed, top_k, 0);

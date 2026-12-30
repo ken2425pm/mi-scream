@@ -15,8 +15,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include "c3_attn.cuh"   // c3_h2f / c3_f2h
 #include "model.hpp"
@@ -35,6 +37,58 @@ constexpr int C3_MO_SHDN_ROW = C3_MO_SH / 32 * 34; // 1972 B a Q8_0 shared-down 
 static_assert(C3_MO_FF == 928 && C3_MO_SH == 1856 && C3_MO_NB_UP == 84 && C3_MO_NB_DN == 29 && C3_MO_UP_ROW == 2016 &&
               C3_MO_DN_ROW == 986 && C3_MO_SHUP_ROW == 2856 && C3_MO_SHDN_ROW == 1972, "c3 moe card layout");
 static_assert(NEXP == 128 && TOPK == 6 && N == 2688, "c3 moe geometry");
+
+// ---- repacked SoA expert rows (t_71b32e2b stage 3: 16-byte aligned pieces for the decode gemv) ----------------
+// A row of nb 32-value quant sub-blocks is grouped into chunks of up to 32 blocks (one warp's lanes):
+//   Q5_1 (24 B a block): chunk c: [A: n*8 B (d f16, m f16, qh u32), padded to 16 B][Q: n*16 B, qs[0..15] as uint4]
+//   Q8_0 (34 B a block): chunk c: [D: n*2 B (d f16), padded to 16 B][Q: n*32 B, qs[0..31] as 2x uint4]
+// A full chunk (n=32) is 768 B (Q5_1) / 1088 B (Q8_0); the tail chunk (n<32) follows at 768*c / 1088*c. Total bytes
+// equal the row-major blocks plus <=16 B pad a chunk. Every warp load is then a coalesced uint2/uint4 (Q5_1) or a
+// pair of uint4 plus one f16 (Q8_0) instead of 34-byte-stride scalar reads. The old row-major sizes (C3_MO_UP_ROW,
+// C3_MO_DN_ROW, ...) stay defined as the GGUF-source / bench-file sizes.
+constexpr int c3_pad16(int x) { return ((x + 15) / 16) * 16; }
+constexpr int c3_soa_q5_row(int nb) {
+    int t = 0;
+    for (int c = 0; c * 32 < nb; ++c) {
+        const int r = nb - 32 * c;
+        const int n = r < 32 ? r : 32;
+        t += c3_pad16(8 * n) + 16 * n;
+    }
+    return t;
+}
+constexpr int c3_soa_q8_row(int nb) {
+    int t = 0;
+    for (int c = 0; c * 32 < nb; ++c) {
+        const int r = nb - 32 * c;
+        const int n = r < 32 ? r : 32;
+        t += c3_pad16(2 * n) + 32 * n;
+    }
+    return t;
+}
+constexpr int C3_MO_UP_ROW_SOA = c3_soa_q5_row(C3_MO_NB_UP);      // 2016
+constexpr int C3_MO_DN_ROW_Q5_SOA = c3_soa_q5_row(C3_MO_NB_DN);   // 704
+constexpr int C3_MO_DN_ROW_Q8_SOA = c3_soa_q8_row(C3_MO_NB_DN);   // 992
+constexpr int C3_MO_SHUP_ROW_SOA = c3_soa_q8_row(N / 32);         // 2864
+constexpr int C3_MO_SHDN_ROW_SOA = c3_soa_q8_row(C3_MO_SH / 32);  // 1984
+static_assert(C3_MO_UP_ROW_SOA == 2016 && C3_MO_DN_ROW_Q5_SOA == 704 && C3_MO_DN_ROW_Q8_SOA == 992 &&
+              C3_MO_SHUP_ROW_SOA == 2864 && C3_MO_SHDN_ROW_SOA == 1984, "c3 moe soa layout");
+// host: place one 24 B Q5_1 block / one 34 B Q8_0 block at its SoA position in a row (row = the row's SoA bytes)
+inline void c3_soa_q5_put(uint8_t* row, int nb, int b, const uint8_t* blk) {
+    const int c = b >> 5, i = b & 31;
+    const int r = nb - 32 * c;
+    const int n = r < 32 ? r : 32;
+    const int base = 768 * c;
+    std::memcpy(row + base + 8 * i, blk, 8);
+    std::memcpy(row + base + c3_pad16(8 * n) + 16 * i, blk + 8, 16);
+}
+inline void c3_soa_q8_put(uint8_t* row, int nb, int b, const uint8_t* blk) {
+    const int c = b >> 5, i = b & 31;
+    const int r = nb - 32 * c;
+    const int n = r < 32 ? r : 32;
+    const int base = 1088 * c;
+    std::memcpy(row + base + 2 * i, blk, 2);
+    std::memcpy(row + base + c3_pad16(2 * n) + 32 * i, blk + 2, 32);
+}
 
 // router logits: grid (NEXP, T), block 256; W [NEXP][N] f32, x [T][N], logits [T][NEXP]
 __global__ void __launch_bounds__(256) k_c3_router_logits(
@@ -113,10 +167,11 @@ __global__ void __launch_bounds__(128) k_c3_router_topk(
     }
 }
 
-// decode GEMV v2 (t_71b32e2b): 128 threads = 4 warps, one output row a warp, 4 rows a block; the token's x row is
-// staged in shared once (float4 loads) and read from there; Q5_1 blocks are 8-byte aligned (3x uint2 loads) and
-// Q8_0 blocks 2-byte aligned (17x uint16 loads) instead of byte-wise reads; relu2=1 folds relu(x)^2 into the store.
-// Same per-lane block order and float expressions as the C3-7 kernels -> bit-identical outputs (checksums unchanged).
+// decode GEMV (t_71b32e2b stage 3, over the SoA expert rows above): RB warps, one output row a warp, 4/8 rows a
+// block; the token's x row staged in shared once (float4 loads); lane l owns blocks l, 32+l, ... in the same order
+// as the C3-7 kernel, so the float expressions and outputs are bit-identical (bench checksums unchanged). Loads are
+// coalesced uint2/uint4 from the SoA chunks, f16->f32 is the hardware convert (__low2float / __half2float) instead
+// of software c3_h2f, relu2=1 folds relu(x)^2 into the store.
 #ifndef C3_GEMV_RB
 #define C3_GEMV_RB 8
 #endif
@@ -145,34 +200,45 @@ __global__ void __launch_bounds__(RB * 32) k_c3_gemv_v2(
     const int nb = n_in >> 5;
     float acc = 0.0f;
     if constexpr (TY == T_Q5_1) {
-        const uint8_t* row = W + (size_t) e * expert_stride + (size_t) r * (size_t) nb * 24;
-        for (int b = lane; b < nb; b += 32) {
-            const uint8_t* p = row + (size_t) b * 24;
-            uint2 a, c, d2;
-            __builtin_memcpy(&a, p, 8);                // d, m (f16), qh
-            __builtin_memcpy(&c, p + 8, 8);            // qs[0..7]
-            __builtin_memcpy(&d2, p + 16, 8);          // qs[8..15]
-            const float dd = c3_h2f((uint16_t) a.x), mm = c3_h2f((uint16_t) (a.x >> 16));
+        const uint8_t* row = W + (size_t) e * expert_stride + (size_t) r * (size_t) c3_soa_q5_row(nb);
+        for (int c = 0; 32 * c + lane < nb; ++c) {
+            const int r_ = nb - 32 * c;
+            const int n = r_ < 32 ? r_ : 32;
+            const int base = 768 * c;
+            uint2 a, q0, q1;
+            __builtin_memcpy(&a, row + base + 8 * lane, 8);            // d, m (f16), qh
+            const int qoff = base + c3_pad16(8 * n) + 16 * lane;
+            __builtin_memcpy(&q0, row + qoff, 8);                      // qs[0..7]
+            __builtin_memcpy(&q1, row + qoff + 8, 8);                  // qs[8..15]
+            const __half2 hdm = *reinterpret_cast<const __half2*>(&a.x);
+            const float dd = __low2float(hdm), mm = __high2float(hdm);
             const uint32_t qh = a.y;
-            const uint32_t qw[4] = {c.x, c.y, d2.x, d2.y};
-            const float* xb = sx + b * 33;
+            const uint32_t qw[4] = {q0.x, q0.y, q1.x, q1.y};
+            const float* xb = sx + (32 * c + lane) * 33;
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 const unsigned byte = (qw[j >> 2] >> (8 * (j & 3))) & 0xFFu;
-                const int q0 = (int) ((byte & 0x0Fu) | (((qh >> j) & 1u) << 4));
-                const int q1 = (int) ((byte >> 4) | (((qh >> (j + 16)) & 1u) << 4));
-                acc += (dd * (float) q0 + mm) * xb[j] + (dd * (float) q1 + mm) * xb[j + 16];
+                const int qv0 = (int) ((byte & 0x0Fu) | (((qh >> j) & 1u) << 4));
+                const int qv1 = (int) ((byte >> 4) | (((qh >> (j + 16)) & 1u) << 4));
+                acc += (dd * (float) qv0 + mm) * xb[j] + (dd * (float) qv1 + mm) * xb[j + 16];
             }
         }
     } else {
-        const uint8_t* row = W + (size_t) e * expert_stride + (size_t) r * (size_t) nb * 34;
-        for (int b = lane; b < nb; b += 32) {
-            const uint16_t* h = (const uint16_t*) (row + (size_t) b * 34);   // 2-byte aligned blocks
-            const float dd = c3_h2f(h[0]);
-            const float* xb = sx + b * 33;
+        const uint8_t* row = W + (size_t) e * expert_stride + (size_t) r * (size_t) c3_soa_q8_row(nb);
+        for (int c = 0; 32 * c + lane < nb; ++c) {
+            const int r_ = nb - 32 * c;
+            const int n = r_ < 32 ? r_ : 32;
+            const int base = 1088 * c;
+            const float dd = __half2float(*reinterpret_cast<const __half*>(row + base + 2 * lane));
+            const int qoff = base + c3_pad16(2 * n) + 32 * lane;
+            uint4 qa, qb;
+            __builtin_memcpy(&qa, row + qoff, 16);                     // qs[0..15]
+            __builtin_memcpy(&qb, row + qoff + 16, 16);                // qs[16..31]
+            const uint32_t qw[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+            const float* xb = sx + (32 * c + lane) * 33;
 #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                const uint16_t w = h[1 + j];
+                const uint32_t w = (qw[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
                 const int q0 = (int) (int8_t) (w & 0xFFu), q1 = (int) (int8_t) (w >> 8);
                 acc += (dd * (float) q0) * xb[2 * j];
                 acc += (dd * (float) q1) * xb[2 * j + 1];

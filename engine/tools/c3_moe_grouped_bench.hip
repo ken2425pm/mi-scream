@@ -62,15 +62,35 @@ int main(int argc, char** argv) {
         rd(shd.data(), shd.size());
         std::fclose(f);
     }
+    // repack the row-major file blocks into the SoA expert-row layout (t_71b32e2b stage 3)
+    const int nb_up = N / 32, nb_dn = C3_MO_FF / 32, nb_shu = N / 32, nb_shd = C3_MO_SH / 32;
+    std::vector<uint8_t> upS((size_t) NEXP * C3_MO_FF * C3_MO_UP_ROW_SOA), dnS((size_t) NEXP * N * C3_MO_DN_ROW_Q8_SOA);
+    std::vector<uint8_t> shuS((size_t) C3_MO_SH * C3_MO_SHUP_ROW_SOA), shdS((size_t) N * C3_MO_SHDN_ROW_SOA);
+    for (int e = 0; e < NEXP; ++e) {
+        for (int r = 0; r < C3_MO_FF; ++r)
+            for (int k = 0; k < nb_up; ++k)
+                c3_soa_q5_put(&upS[((size_t) e * C3_MO_FF + r) * C3_MO_UP_ROW_SOA], nb_up, k,
+                              &up[((size_t) e * C3_MO_FF + r) * C3_MO_UP_ROW + (size_t) k * 24]);
+        for (int r = 0; r < N; ++r)
+            for (int k = 0; k < nb_dn; ++k)
+                c3_soa_q8_put(&dnS[((size_t) e * N + r) * C3_MO_DN_ROW_Q8_SOA], nb_dn, k,
+                              &dn[((size_t) e * N + r) * C3_MO_DN_ROW + (size_t) k * 34]);
+    }
+    for (int r = 0; r < C3_MO_SH; ++r)
+        for (int k = 0; k < nb_shu; ++k)
+            c3_soa_q8_put(&shuS[(size_t) r * C3_MO_SHUP_ROW_SOA], nb_shu, k, &shu[(size_t) r * C3_MO_SHUP_ROW + (size_t) k * 34]);
+    for (int r = 0; r < N; ++r)
+        for (int k = 0; k < nb_shd; ++k)
+            c3_soa_q8_put(&shdS[(size_t) r * C3_MO_SHDN_ROW_SOA], nb_shd, k, &shd[(size_t) r * C3_MO_SHDN_ROW + (size_t) k * 34]);
     float *d_router, *d_bias, *d_log, *d_pr, *d_wt, *d_upo, *d_dno, *d_shuo, *d_sho, *d_x, *d_y1, *d_y2;
     int* d_sel;
     uint8_t *d_up, *d_dn, *d_shu, *d_shd;
     CK(cudaMalloc(&d_router, router.size() * 4)); CK(cudaMemcpy(d_router, router.data(), router.size() * 4, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&d_bias, bias.size() * 4)); CK(cudaMemcpy(d_bias, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&d_up, n_up)); CK(cudaMemcpy(d_up, up.data(), n_up, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&d_dn, n_dn)); CK(cudaMemcpy(d_dn, dn.data(), n_dn, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&d_shu, n_shu)); CK(cudaMemcpy(d_shu, shu.data(), n_shu, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&d_shd, n_shd)); CK(cudaMemcpy(d_shd, shd.data(), n_shd, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_up, upS.size())); CK(cudaMemcpy(d_up, upS.data(), upS.size(), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_dn, dnS.size())); CK(cudaMemcpy(d_dn, dnS.data(), dnS.size(), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_shu, shuS.size())); CK(cudaMemcpy(d_shu, shuS.data(), shuS.size(), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_shd, shdS.size())); CK(cudaMemcpy(d_shd, shdS.data(), shdS.size(), cudaMemcpyHostToDevice));
     CK(cudaMalloc(&d_x, (size_t) TMAX * N * 4));
     CK(cudaMalloc(&d_y1, (size_t) TMAX * N * 4));
     CK(cudaMalloc(&d_y2, (size_t) TMAX * N * 4));
@@ -83,13 +103,13 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&d_shuo, (size_t) TMAX * C3_MO_SH * 4));
     CK(cudaMalloc(&d_sho, (size_t) TMAX * N * 4));
     C3MoeW w;
-    w.router = d_router; w.bias = d_bias; w.up = d_up; w.down = d_dn; w.down_type = T_Q8_0; w.down_row_bytes = C3_MO_DN_ROW;
+    w.router = d_router; w.bias = d_bias; w.up = d_up; w.down = d_dn; w.down_type = T_Q8_0; w.down_row_bytes = C3_MO_DN_ROW_Q8_SOA;
     w.sh_up = d_shu; w.sh_down = d_shd;
     C3MoeWs ws;
     ws.logits = d_log; ws.probs = d_pr; ws.sel = d_sel; ws.wt = d_wt; ws.up_out = d_upo; ws.dn_out = d_dno;
     ws.sh_up_out = d_shuo; ws.sh_out = d_sho;
-    ws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW;
-    ws.expert_dn_stride = (size_t) N * C3_MO_DN_ROW;
+    ws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW_SOA;
+    ws.expert_dn_stride = (size_t) N * C3_MO_DN_ROW_Q8_SOA;
     C3MoeG g;
     {
         const size_t np = (size_t) TMAX * TOPK;
