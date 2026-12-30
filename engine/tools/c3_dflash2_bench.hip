@@ -57,18 +57,6 @@ int main(int argc, char** argv) {
     bool head_ok = outw != nullptr && head.rows > 0;
     std::printf("loaded: gu %d x %d, down %d x %d, kv_all %d x %d, qkv %d x %d, head %d x %d\n", d.gu[0].rows, d.gu[0].cols,
                 d.down[0].rows, d.down[0].cols, d.kv_all.rows, d.kv_all.cols, d.qkv[0].rows, d.qkv[0].cols, head.rows, head.cols);
-    float *d_tv1 = nullptr, *d_tv = nullptr, *d_logits = nullptr;
-    int *d_ti1 = nullptr, *d_ti = nullptr;
-    if (head_ok) {
-        const size_t nv = (size_t) head.rows;
-        d_logits = dnew<float>(d, (size_t) (D2BLK - 1) * nv);
-        d_tv1 = dnew<float>(d, (size_t) (D2BLK - 1) * D2TS * D2K);
-        d_ti1 = dnew<int>(d, (size_t) (D2BLK - 1) * D2TS * D2K);
-        d_tv = dnew<float>(d, (size_t) (D2BLK - 1) * D2K);
-        d_ti = dnew<int>(d, (size_t) (D2BLK - 1) * D2K);
-        d.gout = dnew<float>(d, (size_t) (D2BLK - 1) * D2RANK);
-    }
-
     // synthetic inputs: 4 context rows at positions 0..3 (taps), anchor + mask emb rows, block at P = 4
     uint64_t s = 0x5EEDC3D0ull;
     auto rnd = [&]() { s += 0x9E3779B97F4A7C15ull; uint64_t z = s; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return (float) (((z ^ (z >> 31)) >> 40) * (1.0 / 16777216.0)) * 2.0f - 1.0f; };
@@ -97,40 +85,7 @@ int main(int argc, char** argv) {
         // block at P = CT
         hpos[0] = CT; hpos[1] = 0;   // P, vlo
         CK(cudaMemcpy(d.ctl, hpos, 8, cudaMemcpyHostToDevice));
-        const int R = D2BLK;
-        CK(cudaDeviceSynchronize());
-        const dim3 cg(grid(N), R);
-        k_d2_block_in<<<grid((size_t) R * N), 256>>>(d.emb, d.x, R);
-        for (int il = 0; il < D2L; ++il) {
-            k_d2_rms<<<R, 256>>>(d.x, d.anorm[il], d.xn, conf.eps);
-            gemv(d.aproj[il], d.xn, N, d.dyn, D2DYN, R, d.gpart, 0);
-            k_d2_conv<<<cg, 256>>>(d.xn, d.dyn, d.abase[il], 0, d.c, 0);
-            gemv(d.qkv[il], d.c, N, d.qkvb, D2QKV, R, d.gpart, 0);
-            k_d2_headrope<<<dim3(D2H, R), D2HD>>>(d.qkvb, D2QKV, d.qn[il], conf.eps, d.ctl, conf.rope_base);
-            k_d2_kvstore<<<dim3(D2KVH, R), D2HD>>>(d.qkvb + D2Q, D2QKV, d.kn_all + (size_t) il * D2HD, conf.eps, d.ctl, conf.rope_base,
-                                                   (__half*) d.kc + (size_t) il * D2RING * D2KVD, (__half*) d.vc + (size_t) il * D2RING * D2KVD);
-            k_d2_attn<<<dim3(D2NP, D2KVH * D2QG), 256>>>(d.qkvb, D2QKV, (const __half*) d.kc + (size_t) il * D2RING * D2KVD,
-                                                         (const __half*) d.vc + (size_t) il * D2RING * D2KVD, d.ctl, R, d.part);
-            k_d2_comb<<<dim3(D2H, R), D2HD>>>(d.part, d.ao);
-            gemv(d.wo[il], d.ao, D2Q, d.o, N, R, d.gpart, 0);
-            k_d2_conv<<<cg, 256>>>(d.o, d.dyn, d.abase[il], 1, d.x, 1);
-            k_d2_rms<<<R, 256>>>(d.x, d.fnorm[il], d.xn, conf.eps);
-            gemv(d.mproj[il], d.xn, N, d.dyn, D2DYN, R, d.gpart, 0);
-            k_d2_conv<<<cg, 256>>>(d.xn, d.dyn, d.mbase[il], 0, d.c, 0);
-            gemv(d.gu[il], d.c, N, d.gub, 2 * D2FF, R, d.gpart, 0);
-            k_d2_swiglu<<<grid((size_t) R * D2FF), 256>>>(d.gub, d.h, R);
-            gemv(d.down[il], d.h, D2FF, d.o, N, R, d.gpart, 0);
-            k_d2_conv<<<cg, 256>>>(d.o, d.dyn, d.mbase[il], 1, d.x, 1);
-        }
-        k_d2_rms<<<R - 1, 256>>>(d.x + N, d.onorm, d.hid, conf.eps);
-        if (head_ok) {
-            const int nv = head.rows;
-            gemv(head, d.hid, N, d_logits, nv, R - 1, d.gpart, 0);
-            const int span = (nv + D2TS - 1) / D2TS;
-            k_d2_top16<<<dim3(R - 1, D2TS), 128>>>(d_logits, nullptr, nv, nv, span, d_tv1, d_ti1);
-            k_d2_top16<<<dim3(R - 1, 1), 128>>>(d_tv1, d_ti1, D2TS * D2K, D2TS * D2K, D2TS * D2K, d_tv, d_ti);
-            gemv(d.selh, d.hid, N, d.gout, D2RANK, R - 1, d.gpart, 0);
-        }
+        d2c_block(d, conf, 0);
         CK(cudaDeviceSynchronize());
     };
     auto grab = [&]() {
@@ -150,8 +105,8 @@ int main(int argc, char** argv) {
     if (head_ok) {
         std::vector<float> htv((size_t) (D2BLK - 1) * D2K), hgate((size_t) (D2BLK - 1) * D2RANK);
         std::vector<int> hti((size_t) (D2BLK - 1) * D2K);
-        CK(cudaMemcpy(htv.data(), d_tv, htv.size() * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hti.data(), d_ti, hti.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(htv.data(), d.tv, htv.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hti.data(), d.ti, hti.size() * 4, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(hgate.data(), d.gout, hgate.size() * 4, cudaMemcpyDeviceToHost));
         const Tensor* sp = &gm->t("selector_predecessor.weight");
         const Tensor* sn = &gm->t("selector_successor.weight");

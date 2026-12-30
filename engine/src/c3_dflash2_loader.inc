@@ -129,6 +129,54 @@ inline void d2c_load(Gguf& g, int dev, D2Card& d, bool with_head, const Tensor* 
     d.ctl = dnew<int>(d, 4);
     d.pos1 = dnew<int>(d, 1);
     d.gpart = dnew<float>(d, std::max<size_t>(part_max, 1));
+    if (d.head.rows > 0) {
+        d.logits = dnew<float>(d, (size_t) (D2BLK - 1) * d.head.rows);
+        d.tv1 = dnew<float>(d, (size_t) (D2BLK - 1) * D2TS * D2K);
+        d.ti1 = dnew<int>(d, (size_t) (D2BLK - 1) * D2TS * D2K);
+        d.tv = dnew<float>(d, (size_t) (D2BLK - 1) * D2K);
+        d.ti = dnew<int>(d, (size_t) (D2BLK - 1) * D2K);
+        d.gout = dnew<float>(d, (size_t) (D2BLK - 1) * D2RANK);
+    }
+}
+
+// the block pass on one card: d.emb holds the anchor row (row 0) and the mask rows (rows 1..D2BLK-1), d.ctl holds
+// {P, vlo} (device int[2]); runs the 5 layers, the output norm, and when the head is present the top-D2K candidates
+// per row and the selector gate.
+inline void d2c_block(D2Card& d, const D2Conf& conf, void* st) {
+    cudaStream_t s = S(st);
+    const int R = D2BLK;
+    const dim3 cg(grid(N), R);
+    k_d2_block_in<<<grid((size_t) R * N), 256, 0, s>>>(d.emb, d.x, R);
+    for (int il = 0; il < D2L; ++il) {
+        k_d2_rms<<<R, 256, 0, s>>>(d.x, d.anorm[il], d.xn, conf.eps);
+        gemv(d.aproj[il], d.xn, N, d.dyn, D2DYN, R, d.gpart, s);
+        k_d2_conv<<<cg, 256, 0, s>>>(d.xn, d.dyn, d.abase[il], 0, d.c, 0);
+        gemv(d.qkv[il], d.c, N, d.qkvb, D2QKV, R, d.gpart, s);
+        k_d2_headrope<<<dim3(D2H, R), D2HD, 0, s>>>(d.qkvb, D2QKV, d.qn[il], conf.eps, d.ctl, conf.rope_base);
+        k_d2_kvstore<<<dim3(D2KVH, R), D2HD, 0, s>>>(d.qkvb + D2Q, D2QKV, d.kn_all + (size_t) il * D2HD, conf.eps, d.ctl, conf.rope_base,
+                                                      (__half*) d.kc + (size_t) il * D2RING * D2KVD, (__half*) d.vc + (size_t) il * D2RING * D2KVD);
+        k_d2_attn<<<dim3(D2NP, D2KVH * D2QG), 256, 0, s>>>(d.qkvb, D2QKV, (const __half*) d.kc + (size_t) il * D2RING * D2KVD,
+                                                           (const __half*) d.vc + (size_t) il * D2RING * D2KVD, d.ctl, R, d.part);
+        k_d2_comb<<<dim3(D2H, R), D2HD, 0, s>>>(d.part, d.ao);
+        gemv(d.wo[il], d.ao, D2Q, d.o, N, R, d.gpart, s);
+        k_d2_conv<<<cg, 256, 0, s>>>(d.o, d.dyn, d.abase[il], 1, d.x, 1);
+        k_d2_rms<<<R, 256, 0, s>>>(d.x, d.fnorm[il], d.xn, conf.eps);
+        gemv(d.mproj[il], d.xn, N, d.dyn, D2DYN, R, d.gpart, s);
+        k_d2_conv<<<cg, 256, 0, s>>>(d.xn, d.dyn, d.mbase[il], 0, d.c, 0);
+        gemv(d.gu[il], d.c, N, d.gub, 2 * D2FF, R, d.gpart, s);
+        k_d2_swiglu<<<grid((size_t) R * D2FF), 256, 0, s>>>(d.gub, d.h, R);
+        gemv(d.down[il], d.h, D2FF, d.o, N, R, d.gpart, s);
+        k_d2_conv<<<cg, 256, 0, s>>>(d.o, d.dyn, d.mbase[il], 1, d.x, 1);
+    }
+    k_d2_rms<<<R - 1, 256, 0, s>>>(d.x + N, d.onorm, d.hid, conf.eps);
+    if (d.head.rows > 0) {
+        const int nv = d.head.rows;
+        gemv(d.head, d.hid, N, d.logits, nv, R - 1, d.gpart, s);
+        const int span = (nv + D2TS - 1) / D2TS;
+        k_d2_top16<<<dim3(R - 1, D2TS), 128, 0, s>>>(d.logits, nullptr, nv, nv, span, d.tv1, d.ti1);
+        k_d2_top16<<<dim3(R - 1, 1), 128, 0, s>>>(d.tv1, d.ti1, D2TS * D2K, D2TS * D2K, D2TS * D2K, d.tv, d.ti);
+        gemv(d.selh, d.hid, N, d.gout, D2RANK, R - 1, d.gpart, s);
+    }
 }
 
 __global__ void k_d2_setint(int* p, int v) { p[0] = v; }

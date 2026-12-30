@@ -50,6 +50,8 @@ struct D2Card {
     D2Mat qkv[D2L];
     D2Mat wo[D2L], gu[D2L], down[D2L], aproj[D2L], mproj[D2L], selh;
     D2Mat head;   // the target's output head rows (draft vocabulary part of this card) when given
+    float *tv1 = nullptr, *tv = nullptr;   // head top-16 outputs (gout, logits are in the block buffers above)
+    int *ti1 = nullptr, *ti = nullptr;
     float *hnorm = nullptr, *onorm = nullptr, *anorm[D2L] = {}, *fnorm[D2L] = {}, *qn[D2L] = {}, *kn_all = nullptr,
           *abase[D2L] = {}, *mbase[D2L] = {};
     uint16_t *kc = nullptr, *vc = nullptr;
