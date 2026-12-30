@@ -187,11 +187,15 @@ int main(int argc, char** argv) {
                     int pos = n;
                     std::vector<float> lgm;
                     bool done = false;
+                    int draft_k = 7;
+                    if (const char* dk = std::getenv("FNX_C3_DRAFT_K"); dk && dk[0]) draft_k = std::atoi(dk);
+                    if (draft_k < 1) draft_k = 1;
+                    if (draft_k > 7) draft_k = 7;
                     while (!done && generated < (int) max_new) {
                         int tok = argmax_row(lg.data());
                         if (tok == eos) { finish = "stop"; break; }
                         std::vector<int> drafts;
-                        eng.d2_draft(tok, pos, 7, drafts);
+                        eng.d2_draft(tok, pos, draft_k, drafts);
                         int m = 0;
                         if (!drafts.empty()) {
                             const int k = (int) drafts.size();
