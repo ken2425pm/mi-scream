@@ -453,17 +453,17 @@ void C3Engine::forward(float* xh, int pos0, int T) {
             if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
             c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
             if (kind == 0) {
-                if (pp) c3_pgemm(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, s);
+                if (pp) c3_pgemm16(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0, s);
                 else c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, s);
                 c3_mamba(cd.U, L.convw, L.convb, L.ssmA, L.ssmD, L.ssmDtb, L.ssmNorm, L.S, L.CS, cd.xbc, cd.ypre,
                          cd.mo, T, im.eps, s);
-                if (pp) c3_pgemm(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, s);
+                if (pp) c3_pgemm16(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, 0, s);
                 else c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, s);
             } else if (kind == 1) {
                 if (pp) {
-                    c3_pgemm(L.attnQType, L.attnQ, L.attnQRow, 2048, N, cd.xn, cd.q, T, s);
-                    c3_pgemm(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 128, N, cd.xn, cd.kf, T, s);
-                    c3_pgemm(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 128, N, cd.xn, cd.vf, T, s);
+                    c3_pgemm16(L.attnQType, L.attnQ, L.attnQRow, 2048, N, cd.xn, cd.q, T, 0, s);
+                    c3_pgemm16(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 128, N, cd.xn, cd.kf, T, 0, s);
+                    c3_pgemm16(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 128, N, cd.xn, cd.vf, T, 0, s);
                 } else {
                     c3_dense_gemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q, T, s);
                     c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, s);
@@ -471,7 +471,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 }
                 if (T > 1) c3_attn3(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.ao, pos0, T, s);
                 else c3_attn2(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.attn_work, cd.ao, pos0, T, s);
-                if (pp) c3_pgemm(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, s);
+                if (pp) c3_pgemm16(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, 0, s);
                 else c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, s);
             } else {
                 C3MoeW mw;

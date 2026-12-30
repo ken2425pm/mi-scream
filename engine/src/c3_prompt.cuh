@@ -106,11 +106,70 @@ inline void c3_pgemm(uint32_t ty, const uint8_t* W, size_t row_stride, int n_out
     }
 }
 
+// ---- dense prompt GEMM v2 (t_71b32e2b stage 2b, shared expert + dense projections): 16 output rows x 16 tokens a
+// block (256 threads), x tile and dequantized w tile in shared (padded float4 rows), one (row, token) a thread:
+// 4x less x traffic than c3_pgemm's 4x16 tile (x read once per 16-row block instead of once per 4-row block).
+template <int TY>
+__global__ void __launch_bounds__(256) k_c3_pgemm16(const uint8_t* __restrict__ W, size_t row_stride, int n_out,
+                                                    int n_in, const float* __restrict__ x, float* __restrict__ y,
+                                                    int T, int relu2) {
+    __shared__ __align__(16) float xs[16][36];   // [token in tile][kk]
+    __shared__ __align__(16) float ws[16][36];   // [row in tile][kk]
+    const int r0 = (int) blockIdx.x * 16, t0 = (int) blockIdx.y * 16;
+    const int tid = (int) threadIdx.x;
+    const int r = tid >> 4, t = tid & 15;
+    const int nb = n_in >> 5;
+    float acc = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int iw = tid + u * 256;
+            const int wr = iw >> 5, wk = iw & 31;
+            const int gr = r0 + wr;
+            ws[wr][wk] = (gr < n_out) ? c3_wval<TY>(W + (size_t) gr * row_stride, b, wk) : 0.0f;
+            const int xt = iw >> 5, xk = iw & 31;
+            xs[xt][xk] = (t0 + xt < T) ? x[(size_t) (t0 + xt) * n_in + (size_t) b * 32 + xk] : 0.0f;
+        }
+        __syncthreads();
+        const float* wrp = (const float*) ws + r * 36;
+        const float* xrp = (const float*) xs + t * 36;
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 4) {
+            const float4 w4 = *(const float4*) (wrp + kk);
+            const float4 x4 = *(const float4*) (xrp + kk);
+            acc += w4.x * x4.x;
+            acc += w4.y * x4.y;
+            acc += w4.z * x4.z;
+            acc += w4.w * x4.w;
+        }
+    }
+    if (r0 + r < n_out && t0 + t < T) {
+        if (relu2) { const float v = acc > 0.0f ? acc : 0.0f; acc = v * v; }
+        y[(size_t) (t0 + t) * n_out + (r0 + r)] = acc;
+    }
+}
+
+inline void c3_pgemm16(uint32_t ty, const uint8_t* W, size_t row_stride, int n_out, int n_in, const float* x,
+                       float* y, int T, int relu2, void* st) {
+    if (n_in % 32 != 0) return;
+    const dim3 g((unsigned) ((n_out + 15) / 16), (unsigned) ((T + 15) / 16));
+    cudaStream_t s = (cudaStream_t) st;
+    switch (ty) {
+        case T_Q5_1: k_c3_pgemm16<T_Q5_1><<<g, 256, 0, s>>>(W, row_stride, n_out, n_in, x, y, T, relu2); break;
+        case T_Q8_0: k_c3_pgemm16<T_Q8_0><<<g, 256, 0, s>>>(W, row_stride, n_out, n_in, x, y, T, relu2); break;
+        case T_Q4_K: k_c3_pgemm16<T_Q4_K><<<g, 256, 0, s>>>(W, row_stride, n_out, n_in, x, y, T, relu2); break;
+        case T_Q5_K: k_c3_pgemm16<T_Q5_K><<<g, 256, 0, s>>>(W, row_stride, n_out, n_in, x, y, T, relu2); break;
+        case T_F32: k_c3_pgemm16<T_F32><<<g, 256, 0, s>>>(W, row_stride, n_out, n_in, x, y, T, relu2); break;
+        default: break;
+    }
+}
+
 // the MoE block on the prompt path: router logits and the shared expert as prompt GEMMs (c3_pgemm), the routed
 // experts through the decode gemv across slots (grouped prompt expert GEMMs are a later step: the card's item 3)
 inline void c3_moe_prompt(const C3MoeW& w, const C3MoeWs& ws, const float* x, float* y, int T, void* st) {
     cudaStream_t s = (cudaStream_t) st;
-    c3_pgemm(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, st);
+    c3_pgemm16(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, 0, st);
     k_c3_router_topk<<<(unsigned) T, 128, 0, s>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, T);
     c3_gemv_v2<T_Q5_1>(w.up, ws.expert_up_stride, ws.sel, x, ws.up_out, C3_MO_FF, N, T, 0, 1, st);
     if (w.down_type == T_Q8_0)

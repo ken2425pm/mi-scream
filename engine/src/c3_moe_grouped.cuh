@@ -126,7 +126,7 @@ inline void c3_moe_prompt_grouped(const C3MoeW& w, const C3MoeWs& ws, const C3Mo
                                   int T, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const int np = T * TOPK;
-    c3_pgemm(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, st);
+    c3_pgemm16(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, 0, st);
     k_c3_router_topk<<<(unsigned) T, 128, 0, s>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, T);
     k_c3_route_tables<<<1, 128, 0, s>>>(ws.sel, T, g.off, g.cursor, g.ptok, g.ppos);
     k_c3_gather_rows<<<dim3((unsigned) np, (N + 255) / 256), 256, 0, s>>>(x, g.ptok, g.xp, N);
@@ -243,26 +243,105 @@ __global__ void __launch_bounds__(256) k_c3_moe_grow(const uint8_t* __restrict__
     (void) n_out;
 }
 
+// ---- row/pair tiled grouped prompt GEMM (t_71b32e2b stage 2): 32 output rows x 4 pairs a block (128 threads), the
+// bucket's x rows staged in shared per 32-value k-step (xs[kk][pair]) and the tile's dequantized weights in shared
+// (ws[row][kk], padded, filled once by 4 threads a row — dequant not repeated per pair) so x and w are each read
+// once per row-tile per k-step (the grow kernel's 3.8 GB/layer L2 x traffic dominated at T=64: down 6.5 ms, up
+// 3.3 ms). Each thread (row, pair) dots 32 values per k-step. Bucket pairs go in passes of 4 (bucket mean ~3 at
+// T=64). relu2 fold on the up; per-pair outputs gathered by ppos in sum_ppos. Arithmetic order differs from grow
+// (gate: agreement vs decode <= 2e-5, stable).
+template <int TY>
+__global__ void __launch_bounds__(128) k_c3_moe_p4(const uint8_t* __restrict__ W, size_t exp_stride, size_t row_stride,
+                                                   const int* __restrict__ off, const float* __restrict__ xp,
+                                                   float* __restrict__ y, int n_out, int n_in, int relu2) {
+    __shared__ __align__(16) float xs[4][36];   // [pair][kk], padded float4-aligned
+    __shared__ __align__(16) float ws[32][36];  // [row][kk], padded float4-aligned
+    const int e = (int) blockIdx.y;
+    const int p0 = off[e], p1 = off[e + 1];
+    if (p0 >= p1) return;
+    const int r0 = (int) blockIdx.x * 32;
+    const int tid = (int) threadIdx.x;
+    const int r = tid >> 2, t = tid & 3;        // compute: row in tile, pair
+    const int wr = tid >> 2, wk0 = (tid & 3) * 8;   // ws fill: row, first kk of 8 (0/8/16/24)
+    const int row = r0 + r;
+    const int nb = n_in >> 5;
+    const uint8_t* We = W + (size_t) e * exp_stride;
+    const uint8_t* wrow = (r0 + wr < n_out) ? We + (size_t) (r0 + wr) * row_stride : nullptr;
+    const int xpp = tid >> 5, xkk = tid & 31;
+    for (int pb = p0; pb < p1; pb += 4) {
+        const int m = p1 - pb < 4 ? p1 - pb : 4;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            __syncthreads();                    // previous k-step's reads done
+            xs[xpp][xkk] = (xpp < m) ? xp[(size_t) (pb + xpp) * n_in + (size_t) b * 32 + xkk] : 0.0f;
+            if (wrow) {
+                if constexpr (TY == T_Q5_1) {
+                    const uint8_t* p = wrow + (size_t) b * 24;
+                    uint2 a; __builtin_memcpy(&a, p, 8);
+                    const float d = c3_h2f((uint16_t) a.x), mm = c3_h2f((uint16_t) (a.x >> 16));
+                    const uint32_t qh = a.y;
+                    const int j0 = (wk0 < 16) ? wk0 : (wk0 - 16);
+                    const uint8_t* qsb = p + 8 + j0;
+                    const bool hi = (wk0 >= 16);
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const unsigned byte = qsb[u];
+                        const int kk = wk0 + u;
+                        const int q = (int) ((hi ? (byte >> 4) : (byte & 0x0Fu)) | (((qh >> kk) & 1u) << 4));
+                        ws[wr][kk] = d * (float) q + mm;
+                    }
+                } else {
+                    const uint8_t* p = wrow + (size_t) b * 34;
+                    const float d = c3_h2f(*(const uint16_t*) p);
+                    const int8_t* qsb = (const int8_t*) (p + 2 + wk0);
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) ws[wr][wk0 + u] = d * (float) qsb[u];
+                }
+            } else {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) ws[wr][wk0 + u] = 0.0f;
+            }
+            __syncthreads();
+            if (row < n_out) {
+                const float* wrp = (const float*) ws + r * 36;
+                const float* xrp = (const float*) xs + t * 36;
+#pragma unroll
+                for (int kk = 0; kk < 32; kk += 4) {
+                    const float4 w4 = *(const float4*) (wrp + kk);
+                    const float4 x4 = *(const float4*) (xrp + kk);
+                    acc += w4.x * x4.x;
+                    acc += w4.y * x4.y;
+                    acc += w4.z * x4.z;
+                    acc += w4.w * x4.w;
+                }
+            }
+        }
+        if (row < n_out && t < m) {
+            if (relu2) { const float v = acc > 0.0f ? acc : 0.0f; acc = v * v; }
+            y[(size_t) (pb + t) * n_out + row] = acc;
+        }
+    }
+}
+
 // grouped MoE block with the warp-per-row expert GEMM (same tables/gather/shared/sum as c3_moe_prompt_grouped)
 inline void c3_moe_prompt_grouped_w(const C3MoeW& w, const C3MoeWs& ws, const C3MoeG& g, const float* x, float* y,
                                     int T, void* st) {
     cudaStream_t s = (cudaStream_t) st;
     const int np = T * TOPK;
-    c3_pgemm(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, st);
+    c3_pgemm16(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, 0, st);
     k_c3_router_topk<<<(unsigned) T, 128, 0, s>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, T);
     k_c3_route_tables<<<1, 128, 0, s>>>(ws.sel, T, g.off, g.cursor, g.ptok, g.ppos);
     k_c3_gather_rows<<<dim3((unsigned) np, (N + 255) / 256), 256, 0, s>>>(x, g.ptok, g.xp, N);
-    k_c3_moe_grow<T_Q5_1><<<dim3(C3_MO_FF / 8, NEXP), 256, 0, s>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp, g.upg,
-                                                                   C3_MO_FF, N, 1);
+    k_c3_moe_p4<T_Q5_1><<<dim3(C3_MO_FF / 32, NEXP), 128, 0, s>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp,
+                                                                    g.upg, C3_MO_FF, N, 1);
     if (w.down_type == T_Q8_0)
-        k_c3_moe_grow<T_Q8_0><<<dim3(N / 8, NEXP), 256, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
+        k_c3_moe_p4<T_Q8_0><<<dim3(N / 32, NEXP), 128, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
                                                                  g.dng, N, C3_MO_FF, 0);
     else
-        k_c3_moe_grow<T_Q5_1><<<dim3(N / 8, NEXP), 256, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
+        k_c3_moe_p4<T_Q5_1><<<dim3(N / 32, NEXP), 128, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
                                                                  g.dng, N, C3_MO_FF, 0);
-    c3_pgemm(T_Q8_0, w.sh_up, (size_t) N / 32 * 34, C3_MO_SH, N, x, ws.sh_up_out, T, st);
-    k_c3_relu2<<<(unsigned) (((size_t) T * C3_MO_SH + 255) / 256), 256, 0, s>>>(ws.sh_up_out, (size_t) T * C3_MO_SH);
-    c3_pgemm(T_Q8_0, w.sh_down, (size_t) C3_MO_SH / 32 * 34, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, st);
+    c3_pgemm16(T_Q8_0, w.sh_up, (size_t) N / 32 * 34, C3_MO_SH, N, x, ws.sh_up_out, T, 1, st);
+    c3_pgemm16(T_Q8_0, w.sh_down, (size_t) C3_MO_SH / 32 * 34, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, 0, st);
     k_c3_moe_sum_ppos<<<dim3((N + 255) / 256, (unsigned) T), 256, 0, s>>>(ws.wt, g.dng, ws.sh_out, g.ppos, y, T);
 }
 

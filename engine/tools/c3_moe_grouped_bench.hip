@@ -158,6 +158,30 @@ int main(int argc, char** argv) {
                     T, diff, diffw, perm ? "ok" : "BAD", (unsigned long long) fnv(y4.data(), y4.size()),
                     stablew ? "stable" : "UNSTABLE", td, tg, td / tg, tw, td / tw);
     }
+    // per-kernel breakdown of c3_moe_prompt_grouped_w at T=64 (each launch timed alone)
+    {
+        const int T = 64;
+        c3_moe_prompt_grouped_w(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        const int np = T * TOPK;
+#define G3MK(label, it, call) do { \
+            cudaEvent_t a_, b_; CK(cudaEventCreate(&a_)); CK(cudaEventCreate(&b_)); \
+            for (int q_ = 0; q_ < 3; ++q_) { call; } CK(cudaDeviceSynchronize()); \
+            CK(cudaEventRecord(a_)); for (int q_ = 0; q_ < it; ++q_) { call; } CK(cudaEventRecord(b_)); \
+            CK(cudaEventSynchronize(b_)); float ms_ = 0; CK(cudaEventElapsedTime(&ms_, a_, b_)); \
+            CK(cudaEventDestroy(a_)); CK(cudaEventDestroy(b_)); \
+            std::printf("  grow T=64 %-16s %8.1f us a launch\n", label, ms_ * 1000.0 / it); } while (0)
+        G3MK("router_pgemm", 50, (c3_pgemm(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, d_x, ws.logits, T, 0)));
+        G3MK("router_topk", 50, (k_c3_router_topk<<<(unsigned) T, 128, 0, 0>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, T)));
+        G3MK("route_tables", 50, (k_c3_route_tables<<<1, 128, 0, 0>>>(ws.sel, T, g.off, g.cursor, g.ptok, g.ppos)));
+        G3MK("gather_rows", 30, (k_c3_gather_rows<<<dim3((unsigned) np, (N + 255) / 256), 256, 0, 0>>>(d_x, g.ptok, g.xp, N)));
+        G3MK("p4_up_q5_1", 20, (k_c3_moe_p4<T_Q5_1><<<dim3(C3_MO_FF / 32, NEXP), 128, 0, 0>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp, g.upg, C3_MO_FF, N, 1)));
+        G3MK("p4_down_q8_0", 20, (k_c3_moe_p4<T_Q8_0><<<dim3(N / 32, NEXP), 128, 0, 0>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg, g.dng, N, C3_MO_FF, 0)));
+        G3MK("sh_up_pg16", 30, (c3_pgemm16(T_Q8_0, w.sh_up, (size_t) N / 32 * 34, C3_MO_SH, N, d_x, ws.sh_up_out, T, 1, 0)));
+        G3MK("sh_down_pg16", 30, (c3_pgemm16(T_Q8_0, w.sh_down, (size_t) C3_MO_SH / 32 * 34, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, 0, 0)));
+        G3MK("sum_ppos", 50, (k_c3_moe_sum_ppos<<<dim3((N + 255) / 256, (unsigned) T), 256, 0, 0>>>(ws.wt, g.dng, ws.sh_out, g.ppos, d_y2, T)));
+#undef G3MK
+    }
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }
