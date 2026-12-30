@@ -42,10 +42,11 @@ static std::vector<double> h_rms(const std::vector<double>& x, const std::vector
 static std::vector<double> h_conv(const std::vector<double>& y0, const std::vector<double>* y1, const std::vector<double>& dyn,
                                   const std::vector<double>& base, int side, const std::vector<double>* acc_into) {
     const double* b = base.data() + (size_t) side * 2 * N;
+    const double* dd = dyn.data() + (size_t) side * 2 * D2NG;   // the conv's side slice of the projection
     std::vector<double> out(N);
     for (int e = 0; e < N; ++e) {
-        double o = (b[e] + dyn[(size_t) e / D2G]) * y0[(size_t) e];
-        if (y1) o += (b[N + e] + dyn[(size_t) D2NG + (size_t) e / D2G]) * (*y1)[(size_t) e];
+        double o = (b[e] + dd[(size_t) e / D2G]) * y0[(size_t) e];
+        if (y1) o += (b[N + e] + dd[(size_t) D2NG + (size_t) e / D2G]) * (*y1)[(size_t) e];
         out[(size_t) e] = acc_into ? (*acc_into)[(size_t) e] + o : o;
     }
     return out;
