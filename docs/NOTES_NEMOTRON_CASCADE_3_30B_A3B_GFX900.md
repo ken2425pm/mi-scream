@@ -6,7 +6,7 @@
 | **GPU** | 2 × AMD Radeon Instinct **MI-25** (Vega10, **gfx900**), 16 GB HBM2 each |
 | **Build** | `C3=1 bash build.sh` (host loader check) then `bash engine/tools/build-c3-serve.sh` → `build-gfx900-c3/c3_serve` |
 | **Geometry** | `FNX_C3`: `N=2688, NL=52, NEXP=128, TOPK=6, FF=1856, FF_SH=3712`; Mamba-2 `64 heads x 64 x state 128` / 8 groups / conv 4; NoPE GQA `32 Q / 2 KV / 128` |
-| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K needle and 4K NIAH gates pass; 32K/512K NIAH, 500+500 accuracy and the 125 W perf cells are still open (`t_f168ae43`). Not merged to `main`, not pushed. |
+| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (final binary `176b1e74…`, git `c4b9e74`); 16K prompt answer matches the llama.cpp oracle; open: 512K NIAH + 512K depth decode, 500+500 at 75 W (root), optional prompt-attention tile (`t_caa820ae`, `t_f168ae43`, `t_9d5f19bd`). Not merged to `main`, not pushed. |
 | **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
 ## Geometry (measured from the GGUF header: `gguf_facts.out` beside the plan)
@@ -108,20 +108,22 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
 
 ## Measured (caps quoted; every number traces to a receipt beside the plan, `/media/ken/data/scratch/mi-scream-cascade3/ref/`)
 
-Cap: **125 W per card** (the gpu-lease card cap; no lower cap applied in these runs). Binary: `build-gfx900-c3/c3_serve`
-sha256 `99b70511627b0dedaf6c0f0b949bf98c4a6006a05b69797b2b957284a3db2569`, git head `442082b` on `c3/geometry`
-(worktree `/media/ken/data/scratch/mi-scream-c3`). All measured 2026-12-28.
+Cap: **125 W per card** (the gpu-lease card cap; no lower cap applied in these runs). Final binary:
+`build-gfx900-c3/c3_serve` sha256 `176b1e7428a95ecfe4112c5ebb016031dfa6d4dc4e3a6a50693b912cb26a4e68`, built from code
+`c4b9e74` on `c3/geometry` (worktree `/media/ken/data/scratch/mi-scream-c3`): chunk-64 prompt path, grouped-MoE
+default, attention v2 split-K, async two-card. The 2026-12-28 rows below name the earlier binary `99b70511…`
+(git `442082b`, pre-grouped-default/attention v2) where they were measured on it.
 
 | cell | value | receipt |
 |---|---|---|
-| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **46.50 tok/s** per-prompt mean (pooled median 46.80, n=15) | `c3_perf_125w.out` |
+| G7 decode (temp 0.8, seed 1, 128 new, 5 rounds, 3 prompts) | **47.22 tok/s** per-prompt mean (pooled median 46.09, n=15; per-prompt medians 46.82 / 48.91 / 45.93); 46.50 on the earlier binary | `c3_perf_125w_final.out`, `c3_perf_125w.out` |
 | decode, short context, 8 greedy tokens | 22.4 ms a token = 44.6 tok/s | `c3_9_async.log` |
 | decode at 4K depth | 24.9 ms a token = 40.2 tok/s (41.0 with grouped MoE default) | `c3_9_async.log`, `c3_9_default.log` |
 | decode at 32K depth (NIAH answer) | **43.8 tok/s** (160 ms / 7 tokens) with attention v2 (13.9 before) | `c3_niah32k_v2.log` |
-| prompt read 4K (4,239-token needle) | **31.06 s** = 7.3 ms a token (136 tok/s) | `c3_9_default.log` |
-| prompt read 16K (NIAH prose, prefill_long, n=3) | **123.4 tok/s** (123.4-123.4) | `c3_prefill_long.out` |
-| prompt read 32K (NIAH prose, prefill_long, n=3) | **111.8 tok/s** (111.7-111.9); single 32K NIAH cell 109.2 | `c3_prefill_long.out`, `c3_niah32k.out` |
-| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 129.2 / 136.5 / 134.2 tok/s | `c3_perf_125w.out` |
+| prompt read 4K (4,239-token needle) | **31.06 s** = 7.3 ms a token (136 tok/s); final binary 4,156-token NIAH depths 0/50/100 all PASS, prompt 30.9 s = 134.4 tok/s, decode 54.0 tok/s | `c3_9_default.log`, `c3_niah4k_final.out` |
+| prompt read 16K (NIAH prose, prefill_long, n=3) | **124.6 tok/s** (124.4-124.6), sclk 1270/1243 MHz; 123.4 on the earlier binary | `c3_prefill_long_final.out`, `c3_prefill_long.out` |
+| prompt read 32K (NIAH prose, prefill_long, n=3) | **113.8 tok/s** (113.7-113.8), sclk 1259/1231 MHz; single 32K NIAH cell 113.6 post-v2 | `c3_prefill_long_final.out`, `c3_niah32k_v2.log` |
+| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 129.3 / 136.3 / 134.4 tok/s | `c3_perf_125w_final.out` |
 | prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
 | load from warm page cache | 38.8 s | `c3_serve_smoke.err` |
 | grouped MoE vs decode-style (per block) | x1.20 @T=32, x1.40 @T=64, x1.74 @T=128 | `c3_moe_grouped_bench_v2.out` |
@@ -130,7 +132,8 @@ sha256 `99b70511627b0dedaf6c0f0b949bf98c4a6006a05b69797b2b957284a3db2569`, git h
 | stage table, 64-token chunk (before grouped default) | S 127-134 ms, A 23.6-25.0 ms, E 370-374 ms, host-add 7.2 ms, total 530-539 ms | `c3_p300_async_prof.err` |
 
 Not measured / not published: 500+500 GSM8K+MMLU at 75 W (the 75 W cap needs root; not run), any 512K prompt or
-512K depth decode (needs the attention-depth kernel `t_eae20767`).
+512K depth decode (the depth kernel now exists: 12.4 ms a call, 74 ms/token for the 6 layers at 512K, but a 512K
+prompt read is hours at the measured attention share).
 
 ## Traps specific to this model
 
