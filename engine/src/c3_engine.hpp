@@ -31,6 +31,15 @@ public:
     void forward(float* xh, int pos0, int T);
     // vocab logits for one host row [N]
     void logits(const float* xrow, std::vector<float>& out);
+    // DFlash2 drafter (t_04818eee; loaded when FNX_C3_DFLASH2 names the drafter gguf):
+    bool d2_ready() const;
+    // greedy candidate walk for the anchor token at position pos (anchor = the next token to process at pos)
+    void d2_draft(int anchor, int pos, int max_drafts, std::vector<int>& drafts);
+    // vocab logits for T host rows (out [T][vocab])
+    void logits_multi(const float* xrows, int T, std::vector<float>& out);
+    // snapshot / restore the Mamba-2 states (verify rollback)
+    void states_save();
+    void states_restore();
 
 private:
     struct Impl;

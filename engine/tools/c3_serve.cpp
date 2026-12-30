@@ -175,17 +175,82 @@ int main(int argc, char** argv) {
                 }
                 int generated = 0;
                 std::string finish = "length";
-                int tok = pick_token(lg, temp, seed, top_k, 0);
-                for (;;) {
-                    if (tok == eos) { finish = "stop"; break; }
-                    std::printf("T %d\n", tok);
-                    std::fflush(stdout);
-                    ++generated;
-                    if (generated >= (int) max_new) { finish = "length"; break; }
-                    eng.embed(&tok, 1, xh.data());
-                    eng.forward(xh.data(), n + generated - 1, 1);
-                    eng.logits(xh.data(), lg);
-                    tok = pick_token(lg, temp, seed, top_k, generated);
+                const char* spece = std::getenv("FNX_C3_SPEC");
+                const bool spec_on = spece && spece[0] == '1' && eng.d2_ready() && temp <= 0.0;
+                if (spec_on) {
+                    // DFlash2 drafter verify loop (greedy): state processed through pos-1 tokens; lg = logits at pos-1
+                    // (predicts the token at pos). The anchor token at pos is picked from lg, drafted forward with the
+                    // block's D2BLK-1=7 candidates at pos+1.., verified in one forward of [anchor, drafts...] at
+                    // positions pos..pos+k; the matching prefix + the correction token are emitted.
+                    auto argmax_row = [&](const float* p) { int b = 0; for (int i = 1; i < V; ++i) if (p[i] > p[(size_t) b]) b = i; return b; };
+                    int pos = n;
+                    std::vector<float> lgm;
+                    bool done = false;
+                    while (!done && generated < (int) max_new) {
+                        int tok = argmax_row(lg.data());
+                        if (tok == eos) { finish = "stop"; break; }
+                        std::vector<int> drafts;
+                        eng.d2_draft(tok, pos, 7, drafts);
+                        int m = 0;
+                        if (!drafts.empty()) {
+                            const int k = (int) drafts.size();
+                            std::vector<int> btoks;
+                            btoks.reserve((size_t) k + 1);
+                            btoks.push_back(tok);
+                            for (int d : drafts) btoks.push_back(d);
+                            eng.states_save();
+                            eng.embed(btoks.data(), k + 1, xh.data());
+                            eng.forward(xh.data(), pos, k + 1);
+                            eng.logits_multi(xh.data(), k + 1, lgm);
+                            for (int r = 0; r < k; ++r) {
+                                const int c = argmax_row(&lgm[(size_t) r * (size_t) V]);
+                                if (c == drafts[(size_t) r]) ++m; else break;
+                            }
+                            if (m < k) {
+                                // mismatch at draft m: restore the Mamba states and re-process the accepted prefix
+                                eng.states_restore();
+                                eng.embed(btoks.data(), m + 1, xh.data());
+                                eng.forward(xh.data(), pos, m + 1);
+                                eng.logits_multi(xh.data(), m + 1, lgm);
+                            }
+                            lg.assign(lgm.begin() + (size_t) m * (size_t) V, lgm.begin() + (size_t) (m + 1) * (size_t) V);
+                            std::printf("T %d\n", tok);
+                            std::fflush(stdout);
+                            ++generated;
+                            for (int i = 0; i < m; ++i) {
+                                const int dt = drafts[(size_t) i];
+                                if (dt == eos) { finish = "stop"; done = true; break; }
+                                if (generated >= (int) max_new) break;
+                                std::printf("T %d\n", dt);
+                                std::fflush(stdout);
+                                ++generated;
+                            }
+                            pos += m + 1;
+                            continue;
+                        }
+                        // no drafts this round: one normal step
+                        std::printf("T %d\n", tok);
+                        std::fflush(stdout);
+                        ++generated;
+                        if (generated >= (int) max_new) break;
+                        eng.embed(&tok, 1, xh.data());
+                        eng.forward(xh.data(), pos, 1);
+                        pos += 1;
+                        eng.logits(xh.data(), lg);
+                    }
+                } else {
+                    int tok = pick_token(lg, temp, seed, top_k, 0);
+                    for (;;) {
+                        if (tok == eos) { finish = "stop"; break; }
+                        std::printf("T %d\n", tok);
+                        std::fflush(stdout);
+                        ++generated;
+                        if (generated >= (int) max_new) { finish = "length"; break; }
+                        eng.embed(&tok, 1, xh.data());
+                        eng.forward(xh.data(), n + generated - 1, 1);
+                        eng.logits(xh.data(), lg);
+                        tok = pick_token(lg, temp, seed, top_k, generated);
+                    }
                 }
                 const double decode_ms = now_ms() - td;
                 std::printf("DONE %d %d %.1f %.1f %s 0 0 0\n", generated, n, prompt_ms, decode_ms, finish.c_str());

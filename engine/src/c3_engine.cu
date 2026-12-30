@@ -97,6 +97,13 @@ struct C3Engine::Impl {
     int d2_taps[c3d::D2TAPS] = {21, 28, 35, 44, 50};
     int d2_tap_of[NL];
     int d2_mask = 18;
+    std::unique_ptr<Gguf> d2g;    // the drafter gguf stays mapped (selector tables)
+    const Tensor *d2_selp = nullptr, *d2_seln = nullptr;
+    float *d2_htv = nullptr, *d2_hgate = nullptr, *d2_hemb = nullptr;
+    int *d2_hti = nullptr, *d2_hctl = nullptr;
+    double d2_minp = 0.05;
+    float* d2_snap[NCD] = {nullptr, nullptr};
+    size_t d2_snap_bytes = 0;
     cudaEvent_t evB[NCD] = {nullptr, nullptr};     // per-card: partial D2H done
     cudaEvent_t evRead[NCD] = {nullptr, nullptr};  // per-card: other card's partial read (H2D) done
     int eos = 11;
@@ -430,7 +437,7 @@ void C3Engine::load(const std::string& path, int max_ctx) {
         cd.dnout = (float*) dev_alloc(cd.dev, (size_t) TOPK * t * N * 4);
         cd.shuout = (float*) dev_alloc(cd.dev, t * C3_MO_SH * 4);
         cd.shout = (float*) dev_alloc(cd.dev, t * N * 4);
-        cd.vout = (float*) dev_alloc(cd.dev, (size_t) vstep * 4);
+        cd.vout = (float*) dev_alloc(cd.dev, (size_t) 16 * vstep * 4);   // up to 16 rows (stage-5 verify batches)
         {
             const size_t np = (size_t) C3Engine::PROMPT_CHUNK * TOPK;
             cd.g.off = (int*) dev_alloc(cd.dev, (NEXP + 1) * 4);
@@ -446,8 +453,14 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     // replicated; the draft head is each card's output.weight vocabulary half). Taps at blocks 21/28/35/44/50.
     std::fill(im.d2_tap_of, im.d2_tap_of + NL, -1);
     if (const char* d2p = std::getenv("FNX_C3_DFLASH2"); d2p && d2p[0]) {
-        Gguf dg(d2p);
+        im.d2g.reset(new Gguf(d2p));
+        Gguf& dg = *im.d2g;
         const c3d::D2Meta meta = c3d::d2c_check_meta(dg);
+        im.d2_selp = &dg.t("selector_predecessor.weight");
+        im.d2_seln = &dg.t("selector_successor.weight");
+        for (const Tensor* t : {im.d2_selp, im.d2_seln})
+            if (t->type != T_Q8_0 || t->ne[0] != c3d::D2RANK || (int) t->nrows() != im.vocab_size)
+                throw std::runtime_error("c3 engine: selector table is not [vocab][256] Q8_0");
         for (int k = 0; k < c3d::D2TAPS; ++k) {
             im.d2_taps[k] = meta.taps[k];
             im.d2_tap_of[meta.taps[k]] = k;
@@ -462,6 +475,25 @@ void C3Engine::load(const std::string& path, int max_ctx) {
             const int v0 = c * vstep, vn = std::min(im.vocab_size, (c + 1) * vstep) - v0;
             c3d::d2c_load(dg, cd.dev, im.d2[c], true, &ow, v0, vn);
             cd.d2t = (float*) dev_alloc(cd.dev, (size_t) c3d::D2TAPS * C3Engine::PROMPT_CHUNK * N * 4);
+        }
+        {
+            const auto hpin = [](size_t bytes) {
+                void* p = nullptr;
+                cudaError_t e = cudaHostAlloc(&p, bytes, cudaHostAllocPortable);
+                if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 pin", e));
+                std::memset(p, 0, bytes);
+                return p;
+            };
+            im.d2_htv = (float*) hpin((size_t) NCD * c3d::D2BLK * c3d::D2K * 4);
+            im.d2_hti = (int*) hpin((size_t) NCD * c3d::D2BLK * c3d::D2K * 4);
+            im.d2_hgate = (float*) hpin((size_t) c3d::D2BLK * c3d::D2RANK * 4);
+            im.d2_hemb = (float*) hpin((size_t) 2 * N * 4);
+            im.d2_hctl = (int*) hpin(16);
+            size_t snap = 0;
+            for (int l = 0; l < NL; ++l)
+                if (c3_is_ssm(l)) snap += (size_t) NCH * HS * SSM_STATE * 4 + (size_t) C3_MB_CONVCH * 3 * 4;
+            im.d2_snap_bytes = snap;
+            for (int c = 0; c < NCD; ++c) im.d2_snap[c] = (float*) dev_alloc(im.card[c].dev, snap);
         }
         im.d2_on = true;
         std::fprintf(stderr, "c3 engine: dflash2 drafter %s loaded on %d cards (taps %d %d %d %d %d, mask %d)\n", d2p, NCD,
@@ -707,6 +739,160 @@ void C3Engine::logits(const float* xrow, std::vector<float>& out) {
         const int vn = std::min(im.vocab_size, (c + 1) * vstep) - c * vstep;
         e = cudaMemcpy(&out[(size_t) c * vstep], cd.vout, (size_t) vn * 4, cudaMemcpyDeviceToHost);
         if (e != cudaSuccess) throw std::runtime_error(dev_err("logits copy", e));
+    }
+}
+
+
+bool C3Engine::d2_ready() const { return p_->d2_on; }
+
+void C3Engine::logits_multi(const float* xrows, int T, std::vector<float>& out) {
+    Impl& im = *p_;
+    out.assign((size_t) T * im.vocab_size, 0.0f);
+    const int vstep = (im.vocab_size + NCD - 1) / NCD;
+    for (int c = 0; c < NCD; ++c) {
+        Impl::Card& cd = im.card[c];
+        cudaSetDevice(cd.dev);
+        cudaError_t e = cudaMemcpy(cd.x, xrows, (size_t) T * N * 4, cudaMemcpyHostToDevice);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("logits_multi upload", e));
+        c3_rmsnorm(cd.x, cd.outNorm, cd.xn, T, im.eps, 0);
+        c3_dense_gemv(T_Q8_0, cd.outW, (size_t) N / 32 * 34, 0, vstep, N, cd.xn, cd.vout, T, 0);
+        e = cudaDeviceSynchronize();
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("logits_multi sync", e));
+        const int vn = std::min(im.vocab_size, (c + 1) * vstep) - c * vstep;
+        for (int t = 0; t < T; ++t) {
+            e = cudaMemcpy(&out[(size_t) t * im.vocab_size + (size_t) c * vstep], cd.vout + (size_t) t * vstep,
+                           (size_t) vn * 4, cudaMemcpyDeviceToHost);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("logits_multi copy", e));
+        }
+    }
+}
+
+void C3Engine::states_save() {
+    Impl& im = *p_;
+    for (int c = 0; c < NCD; ++c) {
+        Impl::Card& cd = im.card[c];
+        if (!im.d2_snap[c]) continue;
+        cudaSetDevice(cd.dev);
+        char* dst = (char*) im.d2_snap[c];
+        size_t off = 0;
+        for (int l = 0; l < NL; ++l) {
+            Impl::L& L = cd.l[l];
+            if (!L.S) continue;
+            const size_t sb = (size_t) NCH * HS * SSM_STATE * 4, cb = (size_t) C3_MB_CONVCH * 3 * 4;
+            cudaMemcpy(dst + off, L.S, sb, cudaMemcpyDeviceToDevice);
+            off += sb;
+            cudaMemcpy(dst + off, L.CS, cb, cudaMemcpyDeviceToDevice);
+            off += cb;
+        }
+    }
+}
+
+void C3Engine::states_restore() {
+    Impl& im = *p_;
+    for (int c = 0; c < NCD; ++c) {
+        Impl::Card& cd = im.card[c];
+        if (!im.d2_snap[c]) continue;
+        cudaSetDevice(cd.dev);
+        const char* src = (const char*) im.d2_snap[c];
+        size_t off = 0;
+        for (int l = 0; l < NL; ++l) {
+            Impl::L& L = cd.l[l];
+            if (!L.S) continue;
+            const size_t sb = (size_t) NCH * HS * SSM_STATE * 4, cb = (size_t) C3_MB_CONVCH * 3 * 4;
+            cudaMemcpy(L.S, src + off, sb, cudaMemcpyDeviceToDevice);
+            off += sb;
+            cudaMemcpy(L.CS, src + off, cb, cudaMemcpyDeviceToDevice);
+            off += cb;
+        }
+    }
+}
+
+// the selector row of a Q8_0 [vocab][256] table as 256 floats (as dflash2.cpp sel_row)
+static void c3_sel_row(const Tensor* t, int id, float* out) {
+    const uint8_t* row = t->data + (size_t) id * t->row_bytes();
+    for (int b = 0; b < c3d::D2RANK / 32; ++b) {
+        uint16_t dh;
+        std::memcpy(&dh, row + b * 34, 2);
+        __half h;
+        std::memcpy(&h, &dh, 2);
+        const float d = __half2float(h);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
+    }
+}
+
+// greedy candidate walk for the anchor token at position pos (anchor = the token that will sit at pos; the block's
+// rows are [anchor, mask..] at positions pos..pos+D2BLK-1; row e's hidden predicts the token at pos+1+e)
+void C3Engine::d2_draft(int anchor, int pos, int max_drafts, std::vector<int>& drafts) {
+    Impl& im = *p_;
+    drafts.clear();
+    if (!im.d2_on || max_drafts <= 0) return;
+    const int ids[2] = {anchor, im.d2_mask};
+    embed(ids, 2, im.d2_hemb);
+    im.d2_hctl[0] = pos;
+    im.d2_hctl[1] = std::max(0, pos - (c3d::D2RING - c3d::D2BLK));
+    for (int c = 0; c < NCD; ++c) {
+        Impl::Card& cd = im.card[c];
+        cudaSetDevice(cd.dev);
+        cudaStream_t s = cd.st;
+        cudaError_t e = cudaMemcpyAsync(im.d2[c].emb, im.d2_hemb, (size_t) 2 * N * 4, cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 emb upload", e));
+        e = cudaMemcpyAsync(im.d2[c].ctl, im.d2_hctl, 8, cudaMemcpyHostToDevice, s);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 ctl upload", e));
+        c3d::d2c_block(im.d2[c], im.d2conf, s);
+        e = cudaMemcpyAsync(im.d2_htv + (size_t) c * c3d::D2BLK * c3d::D2K, im.d2[c].tv,
+                            (size_t) (c3d::D2BLK - 1) * c3d::D2K * 4, cudaMemcpyDeviceToHost, s);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 tv copy", e));
+        e = cudaMemcpyAsync(im.d2_hti + (size_t) c * c3d::D2BLK * c3d::D2K, im.d2[c].ti,
+                            (size_t) (c3d::D2BLK - 1) * c3d::D2K * 4, cudaMemcpyDeviceToHost, s);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 ti copy", e));
+        if (c == 0) {
+            e = cudaMemcpyAsync(im.d2_hgate, im.d2[c].gout, (size_t) (c3d::D2BLK - 1) * c3d::D2RANK * 4,
+                                cudaMemcpyDeviceToHost, s);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 gate copy", e));
+        }
+        e = cudaStreamSynchronize(s);
+        if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 block sync", e));
+    }
+    const int vstep = (im.vocab_size + NCD - 1) / NCD;
+    int prev = anchor;
+    for (int e = 0; e < c3d::D2BLK - 1 && (int) drafts.size() < max_drafts; ++e) {
+        float A[c3d::D2RANK], B[c3d::D2RANK];
+        c3_sel_row(im.d2_selp, prev, A);
+        const float* gv = im.d2_hgate + (size_t) e * c3d::D2RANK;
+        for (int r = 0; r < c3d::D2RANK; ++r) A[r] *= gv[r];
+        int at[NCD] = {};
+        std::vector<std::pair<float, int>> cand;
+        cand.reserve(c3d::D2K);
+        while ((int) cand.size() < c3d::D2K) {
+            int best = -1;
+            float bv = 0.f;
+            for (int c = 0; c < NCD; ++c) {
+                if (at[c] >= c3d::D2K) continue;
+                const float v = im.d2_htv[((size_t) c * c3d::D2BLK + (size_t) e) * c3d::D2K + (size_t) at[c]];
+                if (best < 0 || v > bv) best = c, bv = v;
+            }
+            if (best < 0) break;
+            const int idx = im.d2_hti[((size_t) best * c3d::D2BLK + (size_t) e) * c3d::D2K + (size_t) at[best]++];
+            if (idx < 0) continue;
+            const int tok = best * vstep + idx;
+            if (tok < 0 || tok >= im.vocab_size) continue;
+            c3_sel_row(im.d2_seln, tok, B);
+            float a = 0.0f;
+            for (int r = 0; r < c3d::D2RANK; ++r) a += A[r] * B[r];
+            const float sc = bv + a;
+            if (std::isfinite(sc)) cand.emplace_back(sc, tok);
+        }
+        if (cand.empty()) break;
+        std::sort(cand.begin(), cand.end(), [](const std::pair<float, int>& x, const std::pair<float, int>& y) {
+            return x.first > y.first || (x.first == y.first && x.second < y.second);
+        });
+        double Z = 0.0;
+        const double mx = cand[0].first;
+        for (const auto& cd2 : cand) Z += std::exp((double) cd2.first - mx);
+        const double pbest = 1.0 / Z;
+        if (pbest < im.d2_minp) break;
+        drafts.push_back(cand[0].second);
+        prev = cand[0].second;
     }
 }
 
