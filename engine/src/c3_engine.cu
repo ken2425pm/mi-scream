@@ -760,7 +760,8 @@ void C3Engine::logits_multi(const float* xrows, int T, std::vector<float>& out) 
         cudaError_t e = cudaMemcpy(cd.x, xrows, (size_t) T * N * 4, cudaMemcpyHostToDevice);
         if (e != cudaSuccess) throw std::runtime_error(dev_err("logits_multi upload", e));
         c3_rmsnorm(cd.x, cd.outNorm, cd.xn, T, im.eps, 0);
-        c3_dense_gemv(T_Q8_0, cd.outW, (size_t) N / 32 * 34, 0, vstep, N, cd.xn, cd.vout, T, 0);
+        if (T == 1) c3_dense_gemv(T_Q8_0, cd.outW, (size_t) N / 32 * 34, 0, vstep, N, cd.xn, cd.vout, T, 0);
+        else c3_pgemm16(T_Q8_0, cd.outW, (size_t) N / 32 * 34, vstep, N, cd.xn, cd.vout, T, 0, 0);   // weights read once per chunk
         e = cudaDeviceSynchronize();
         if (e != cudaSuccess) throw std::runtime_error(dev_err("logits_multi sync", e));
         const int vn = std::min(im.vocab_size, (c + 1) * vstep) - c * vstep;
