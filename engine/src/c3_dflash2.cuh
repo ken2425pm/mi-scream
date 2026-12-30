@@ -49,6 +49,7 @@ struct D2Card {
     D2Mat kv_all;
     D2Mat qkv[D2L];
     D2Mat wo[D2L], gu[D2L], down[D2L], aproj[D2L], mproj[D2L], selh;
+    D2Mat head;   // the target's output head rows (draft vocabulary part of this card) when given
     float *hnorm = nullptr, *onorm = nullptr, *anorm[D2L] = {}, *fnorm[D2L] = {}, *qn[D2L] = {}, *kn_all = nullptr,
           *abase[D2L] = {}, *mbase[D2L] = {};
     uint16_t *kc = nullptr, *vc = nullptr;
@@ -507,6 +508,8 @@ void d2_ingest(const D2Conf& d2, const D2Card& d, const float* cx, int T, const 
     k_d2_kvstore<<<dim3(D2L * D2KVH, T), D2HD, 0, S(st)>>>(d.kvb, D2L * 2 * D2KVD, d.kn_all, d2.eps, pos0, d2.rope_base, (__half*) d.kc,
                                                           (__half*) d.vc);
 }
+
+#include "c3_dflash2_loader.inc"
 
 }  // namespace c3d
 

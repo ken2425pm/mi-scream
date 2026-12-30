@@ -41,107 +41,22 @@ int main(int argc, char** argv) {
     const int iters = argc > 2 ? std::atoi(argv[2]) : 10;
     const char* target_path = argc > 3 ? argv[3] : nullptr;
     Gguf g(argv[1]);
-    // metadata gates
-    const auto ck_num = [&](const char* key, long long want) {
-        if (!g.has(key)) { std::fprintf(stderr, "missing %s\n", key); std::exit(2); }
-        const long long v = (long long) g.i(key);
-        if (v != want) { std::fprintf(stderr, "%s = %lld, want %lld\n", key, v, want); std::exit(2); }
-        return v;
-    };
-    ck_num("dflash.block_count", D2L);
-    ck_num("dflash.embedding_length", N);
-    ck_num("dflash.feed_forward_length", D2FF);
-    ck_num("dflash.attention.head_count", D2H);
-    ck_num("dflash.attention.head_count_kv", D2KVH);
-    ck_num("dflash.block_size", D2BLK);
-    ck_num("dflash.conv_kernel_size", 2);
-    ck_num("dflash.conv_group_size", D2G);
-    ck_num("dflash.selector_rank", D2RANK);
-    ck_num("dflash.selector_top_k", D2K);
-    ck_num("dflash.attention.sliding_window", D2WIN);
-    const std::vector<int64_t> tl = g.ia("dflash.target_layers");
-    if (tl.size() != D2TAPS) { std::fprintf(stderr, "target_layers size %zu\n", tl.size()); return 2; }
+    const D2Meta meta = d2c_check_meta(g);
     std::printf("meta ok: %d layers, block %d, taps", D2L, D2BLK);
-    for (auto v : tl) std::printf(" %lld", (long long) v);
-    std::printf(", N %d FF %d Q %d KV %d\n", N, D2FF, D2Q, D2KVD);
-
+    for (int k = 0; k < D2TAPS; ++k) std::printf(" %d", meta.taps[k]);
+    std::printf(", N %d FF %d Q %d KV %d, mask %d\n", N, D2FF, D2Q, D2KVD, meta.mask_token);
     D2Conf conf;
-    if (g.has("dflash.rope.freq_base")) conf.rope_base = (float) g.num("dflash.rope.freq_base");
-    if (g.has("dflash.attention.layer_norm_rms_epsilon")) conf.eps = (float) g.num("dflash.attention.layer_norm_rms_epsilon");
-
+    conf.eps = meta.eps;
+    conf.rope_base = meta.rope_base;
     D2Card d;
-    d.dev = 0;
-    CK(cudaSetDevice(0));
-    size_t part_max = 0;
-    const auto part_of = [&](const D2Mat& mt) { part_max = std::max(part_max, gemv_part_floats(mt.rows, mt.cols)); };
-    const auto bt = [&](int il, const char* name) { return &g.t("blk." + std::to_string(il) + "." + name); };
-    const Tensor* fc = &g.t("fc.weight");
-    if (fc->ne[0] != (int64_t) D2TAPS * N || fc->nrows() != N) { std::fprintf(stderr, "fc.weight dims %lld x %lld\n", (long long) fc->ne[0], (long long) fc->nrows()); return 2; }
-    for (int k = 0; k < D2TAPS; ++k) d.fck[k] = upload(d, {fc}, k * N, N), part_of(d.fck[k]);
-    std::vector<const Tensor*> kv, kn;
-    for (int il = 0; il < D2L; ++il) {
-        kv.push_back(bt(il, "attn_k.weight")), kv.push_back(bt(il, "attn_v.weight"));
-        kn.push_back(bt(il, "attn_k_norm.weight"));
-        d.qkv[il] = upload(d, {bt(il, "attn_q.weight"), bt(il, "attn_k.weight"), bt(il, "attn_v.weight")});
-        d.wo[il] = upload(d, {bt(il, "attn_output.weight")});
-        d.gu[il] = upload(d, {bt(il, "ffn_gate.weight"), bt(il, "ffn_up.weight")});
-        d.down[il] = upload(d, {bt(il, "ffn_down.weight")});
-        d.aproj[il] = upload(d, {bt(il, "attn_conv_proj.weight")});
-        d.mproj[il] = upload(d, {bt(il, "ffn_conv_proj.weight")});
-        if (d.qkv[il].rows != D2QKV || d.qkv[il].cols != N || d.wo[il].rows != N || d.wo[il].cols != D2Q ||
-            d.gu[il].rows != 2 * D2FF || d.gu[il].cols != N || d.down[il].rows != N || d.down[il].cols != D2FF ||
-            d.aproj[il].rows != D2DYN || d.mproj[il].rows != D2DYN) {
-            std::fprintf(stderr, "layer %d shapes: qkv %d x %d, wo %d x %d, gu %d x %d, down %d x %d, conv %d x %d\n", il,
-                         d.qkv[il].rows, d.qkv[il].cols, d.wo[il].rows, d.wo[il].cols, d.gu[il].rows, d.gu[il].cols,
-                         d.down[il].rows, d.down[il].cols, d.aproj[il].rows, d.aproj[il].cols);
-            return 2;
-        }
-        for (const D2Mat* mt : {&d.qkv[il], &d.wo[il], &d.gu[il], &d.down[il], &d.aproj[il], &d.mproj[il]}) part_of(*mt);
-        d.anorm[il] = upload_f32(d, {bt(il, "attn_norm.weight")}, N);
-        d.fnorm[il] = upload_f32(d, {bt(il, "ffn_norm.weight")}, N);
-        d.qn[il] = upload_f32(d, {bt(il, "attn_q_norm.weight")}, D2HD);
-        d.abase[il] = upload_f32(d, {bt(il, "attn_conv_base")}, (size_t) 4 * N);
-        d.mbase[il] = upload_f32(d, {bt(il, "ffn_conv_base")}, (size_t) 4 * N);
-    }
-    d.kv_all = upload(d, kv);
-    part_of(d.kv_all);
-    d.kn_all = upload_f32(d, kn, D2HD);
-    d.selh = upload(d, {&g.t("selector_hidden.weight")});
-    part_of(d.selh);
-    if (d.selh.rows != D2RANK || d.selh.cols != N) { std::fprintf(stderr, "selector_hidden %d x %d\n", d.selh.rows, d.selh.cols); return 2; }
-    d.hnorm = upload_f32(d, {&g.t("enc.output_norm.weight")}, N);
-    d.onorm = upload_f32(d, {&g.t("output_norm.weight")}, N);
-    d.kc = dnew<uint16_t>(d, (size_t) D2L * D2RING * D2KVD);
-    d.vc = dnew<uint16_t>(d, (size_t) D2L * D2RING * D2KVD);
-    d.cx = dnew<float>(d, (size_t) MAXT * N);
-    d.xin = dnew<float>(d, (size_t) MAXT * N);
-    d.kvb = dnew<float>(d, (size_t) MAXT * D2L * 2 * D2KVD);
-    d.emb = dnew<float>(d, (size_t) 2 * N);
-    d.x = dnew<float>(d, (size_t) D2BLK * N);
-    d.xn = dnew<float>(d, (size_t) D2BLK * N);
-    d.c = dnew<float>(d, (size_t) D2BLK * N);
-    d.dyn = dnew<float>(d, (size_t) D2BLK * D2DYN);
-    d.qkvb = dnew<float>(d, (size_t) D2BLK * D2QKV);
-    d.ao = dnew<float>(d, (size_t) D2BLK * D2Q);
-    d.o = dnew<float>(d, (size_t) D2BLK * N);
-    d.gub = dnew<float>(d, (size_t) D2BLK * 2 * D2FF);
-    d.h = dnew<float>(d, (size_t) D2BLK * D2FF);
-    d.part = dnew<float>(d, (size_t) D2BLK * D2H * D2NP * (D2HD + 2));
-    d.hid = dnew<float>(d, (size_t) D2BLK * N);
-    d.ctl = dnew<int>(d, 4);
-    D2Mat head;            // the target's output head over the whole vocabulary (draft logits), when a target gguf is given
-    bool head_ok = false;
     Gguf* gm = nullptr;
-    if (target_path) {
-        gm = new Gguf(target_path);
-        const Tensor& ow = gm->t("output.weight");
-        if (ow.type != T_Q8_0 || ow.ne[0] != N) { std::fprintf(stderr, "target output.weight: not [vocab][%d] Q8_0\n", N); return 2; }
-        head = upload(d, {&ow});
-        part_of(head);
-        head_ok = head.rows > 0 && head.cols == N;
-        std::printf("target head: %d x %d (vocab %d)\n", head.rows, head.cols, head.rows);
-    }
-    d.gpart = dnew<float>(d, std::max<size_t>(part_max, 1));
+    const Tensor* outw = nullptr;
+    if (target_path) { gm = new Gguf(target_path); outw = &gm->t("output.weight"); }
+    d2c_load(g, 0, d, target_path != nullptr, outw);
+    D2Mat head = d.head;
+    bool head_ok = outw != nullptr && head.rows > 0;
+    std::printf("loaded: gu %d x %d, down %d x %d, kv_all %d x %d, qkv %d x %d, head %d x %d\n", d.gu[0].rows, d.gu[0].cols,
+                d.down[0].rows, d.down[0].cols, d.kv_all.rows, d.kv_all.cols, d.qkv[0].rows, d.qkv[0].cols, head.rows, head.cols);
     float *d_tv1 = nullptr, *d_tv = nullptr, *d_logits = nullptr;
     int *d_ti1 = nullptr, *d_ti = nullptr;
     if (head_ok) {
@@ -153,8 +68,6 @@ int main(int argc, char** argv) {
         d_ti = dnew<int>(d, (size_t) (D2BLK - 1) * D2K);
         d.gout = dnew<float>(d, (size_t) (D2BLK - 1) * D2RANK);
     }
-    std::printf("loaded: part_max %.2f MB, kv_all %d x %d, gu %d x %d, down %d x %d, fc[0] %d x %d\n", part_max * 4 / 1e6,
-                d.kv_all.rows, d.kv_all.cols, d.gu[0].rows, d.gu[0].cols, d.down[0].rows, d.down[0].cols, d.fck[0].rows, d.fck[0].cols);
 
     // synthetic inputs: 4 context rows at positions 0..3 (taps), anchor + mask emb rows, block at P = 4
     uint64_t s = 0x5EEDC3D0ull;
