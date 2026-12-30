@@ -6,7 +6,7 @@
 | **GPU** | 2 × AMD Radeon Instinct **MI-25** (Vega10, **gfx900**), 16 GB HBM2 each |
 | **Build** | `C3=1 bash build.sh` (host loader check) then `bash engine/tools/build-c3-serve.sh` → `build-gfx900-c3/c3_serve` |
 | **Geometry** | `FNX_C3`: `N=2688, NL=52, NEXP=128, TOPK=6, FF=1856, FF_SH=3712`; Mamba-2 `64 heads x 64 x state 128` / 8 groups / conv 4; NoPE GQA `32 Q / 2 KV / 128` |
-| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (final binary `176b1e74…`, git `c4b9e74`); 16K prompt answer matches the llama.cpp oracle; open: 512K NIAH + 512K depth decode (hours), 500+500 at 75 W (measured at 125 W: gsm8k 208/500, mmlu 239/500; the 75 W cap needs root), optional prompt-attention tile (`t_caa820ae`, `t_f168ae43`, `t_9d5f19bd`). Not merged to `main`, not pushed. |
+| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (final binary `176b1e74…`, git `c4b9e74`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 landed (`t_9d5f19bd`, binary `b216fb1b…`); open: 512K NIAH + 512K depth decode (hours), 500+500 at 75 W (measured at 125 W: gsm8k 208/500, mmlu 239/500; the 75 W cap needs root) (`t_caa820ae`, `t_f168ae43`). Not merged to `main`, not pushed. |
 | **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
 ## Geometry (measured from the GGUF header: `gguf_facts.out` beside the plan)
@@ -51,11 +51,14 @@
 - **Prompt path**: dense projections, router logits and the shared expert are prompt GEMMs; the MoE routed experts
   use a warp-per-row grouped GEMM (device routing tables: histogram -> offsets -> pairs) which is the default for
   prompt chunks (`FNX_C3_GROUPED=0` turns it off); the decode-style dense GEMV is kept (`FNX_C3_PROMPT=0`).
-  **Attention** is the v2 split-K decode kernel (no query-tiled flash prompt kernel): 5.4 % (300 tok) -> 7.4 % (4k)
-  -> 13.8 % (16k) of prompt time per token, 24 -> 111 ms per 64-token chunk across 16k; every query row re-scans
-  the keys (~12 GB/s effective). A query-tiled kernel is the remaining prompt win. A 512K prompt read is still
-  hours (per-token attention at 512K depth: 6 layers x 12.4 ms = 74 ms/token from the bench, so a 512K depth
-  decode is affordable, the 512K prompt is not).
+  **Attention**: prompt chunks (T > 1) use the query-tiled kernel v3 (`k_c3_attn_prompt`, TQ=16 rows a block for
+  T>=48 else TQ=8; 32-key tile staged in shared as [32][132] f32; lane = key; 2 LDS + 1 FMA a dim; grid =
+  ceil(T/TQ) x 16). Decode T=1 keeps the v2 split-K kernel. v3 is x2.1 (n_kv 4096) .. x3.1-3.2 (16384/32768) the
+  v2 kernel at T=64 (bench, 26.5 / 72.4 / 146.0 us a token a layer). In-engine at 16k: A 1.08 -> 0.614 ms/token
+  (13.8 % -> 8.2 %), last chunk A 111.4 -> 51.6 ms; 16k prompt 130.9 -> 120.8 s (132.3 tok/s), NIAH 32K prompt
+  113.6 -> 127.8 tok/s. Still: 16 heads re-dequantize the same K/V tile (16 blocks a head-group) — the next lever
+  if more is wanted. A 512K prompt read is still hours (~4.4 h estimated at 125 W; per-token attention at 512K
+  depth: 6 layers x 12.4 ms = 74 ms/token from the bench, so a 512K depth decode is affordable, the prompt is not).
   The Mamba-2 scan stays sequential over the chunk (7.0 us a token a layer = ~0.16 ms/token, ~8 % of the S stage;
   a chunked SSD product form is not warranted). The dense prompt GEMMs use a 16-token tile (4 weight reads per
   64-token chunk) — the obvious S-stage win is a 32/64-token tile.
@@ -76,6 +79,7 @@ Component kernels (card 0 under `gpu-lease`; standalone benches beside the kerne
 |---|---|---|
 | Mamba-2 (`c3_mamba.cuh`) | `c3_mamba_bench.hip` | fp64 <= 1.5e-7, 64-token chunk carry 0/131072 differ, T=1 26.6 us a call |
 | attention (`c3_attn.cuh`) | `c3_attn_bench.hip`, `c3_attn2_bench.hip` | v2 (split-K + 4-key ILP + word loads, in the engine): KV write bit-exact; fp64 <= 2.7e-7 (T=1..16, n_kv 1/31/32/33/300/4096 incl split 8); checksums stable; T=1 1024 65 us / 4096 142 us / 32768 1.11 ms / 524288 12.4 ms a call (x4.4..x11.6 over the C3-6 kernel) |
+| prompt attention v3 (`c3_attn.cuh`, t_9d5f19bd) | `c3_attn3_bench.hip` | query-tiled (TQ=16/512 thr T>=48, TQ=8/256 below): T=1..16 pos0=300 2.26e-7..2.39e-7, T=64 2.57e-7, edges 0..7.1e-7, T=2@pos0=31 2.41e-7, stable; T=64 26.5/72.4/146.0 us a token at n_kv 4096/16384/32768 = x2.1/x3.1/x3.2 v2 |
 | MoE (`c3_moe.cuh`) | `c3_moe_bench.hip` | router vs llama.cpp layer-1 dump: probs 1.2e-7, top-6 identical in order, weights 1.4e-7; block vs fp64 1.0e-7 |
 | dense mixed-quant (`c3_dense.cuh`) | `c3_dense_bench.hip` | Q5_1/Q8_0/Q4_K/Q5_K vs fp64 <= 1.8e-7, column slice ok, checksums stable |
 | prompt GEMMs (`c3_prompt.cuh`) | `c3_prompt_bench.hip` | fp64 <= 1.7e-6, vs decode gemv <= 1.7e-6 |
@@ -106,7 +110,11 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
   ('1159-AB'). Footnote: on a pathological 4x-repeated 4k prompt (16,956 tok) the oracle answers while the engine
   continues the repeated filler (2x repeats answer; 4K/32K NIAH pass) — a marginal greedy boundary, cause not
   isolated (INT8 KV / fp32 order suspected).
-- **500+500 accuracy, 125 W** (final binary; runner `ref/c3_accuracy.py`: Cascade GGUF vocab via `ref/detok_ids.py`,
+- **Prompt attention v3** (t_9d5f19bd; binary `b216fb1b…`; `ref/c3_attn3_gates.log`): 300-token prompt tokens
+  identical to the decode path; 4k needle ' crimson-heron-4821' in 30.61 s; 16k prose prompt same answer as the
+  llama.cpp oracle in 120.8 s = 132.3 tok/s (was 130.9 s); NIAH 16K PASS ('1159-AB', prompt 131.9 tok/s) and
+  NIAH 32K PASS ('6690-RK', prompt 127.8 tok/s, was 113.6); decode T=1 path unchanged (c3_attn2).
+- **500+500 accuracy, 125 W** (runner `ref/c3_accuracy.py`: Cascade GGUF vocab via `ref/detok_ids.py`,
   prompts / extract rules / dataset keys from `tests/regression.py`, one engine load):
   default fast prompt path gsm8k **208/500 (41.6 %)** md5 `9bb70197a6476bd69ca836d1e4882d7e` (111,758 tokens),
   mmlu **239/500 (47.8 %)** md5 `e189d3e57490a8d77ddaa7688771ed11` (3,598 tokens), 1,000 requests in 2,764 s;
@@ -139,7 +147,8 @@ default, attention v2 split-K, async two-card. The 2026-12-28 rows below name th
 | prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
 | load from warm page cache | 38.8 s | `c3_serve_smoke.err` |
 | grouped MoE vs decode-style (per block) | x1.20 @T=32, x1.40 @T=64, x1.74 @T=128 | `c3_moe_grouped_bench_v2.out` |
-| stage table, prompt 64-token chunk (default build: prompt GEMMs, grouped MoE, attention v2, async) | per token: 300 tok 7.24 ms (S 2.07 / A 0.39 / E 4.66 / add 0.12); 4k 7.31 (S 2.03 / A 0.54 / E 4.62); 16k 7.85 (S 2.04 / A 1.08 / E 4.60 / add 1.7 %); 16k prompt 133.0 s = 127.5 tok/s; attention per chunk 24 -> 111 ms across 16k (MoE and Mamba flat) | `c3_prof_{300,4k,16k}.err` |
+| stage table, prompt 64-token chunk (default build: prompt GEMMs, grouped MoE, attention v3, async) | 16k prompt: per token 7.524 ms — S 2.044 (27.2 %) / A 0.614 (8.2 %) / E 4.742 (63.0 %) / add 0.125; 16k prose prompt 120.8 s = 132.3 tok/s; A per chunk 24.1 -> 51.6 ms across 16k (was 24.2 -> 111.4 with v2) | `c3_16k_a3_prof.err` |
+| stage table, prompt 64-token chunk (attention v2, before t_9d5f19bd) | per token: 300 tok 7.24 ms (S 2.07 / A 0.39 / E 4.66 / add 0.12); 4k 7.31 (S 2.03 / A 0.54 / E 4.62); 16k 7.85 (S 2.04 / A 1.08 / E 4.60 / add 1.7 %); 16k prompt 133.0 s = 127.5 tok/s; attention per chunk 24 -> 111 ms across 16k (MoE and Mamba flat) | `c3_prof_{300,4k,16k}.err` |
 | decode T=1, greedy (prof on) | 15.5 ms/token at 300 ctx; 15.9 at 4k; 18.1 at 16k (S ~4.8-4.9, A 1.5->3.6, E 9.0-9.5) | `c3_prof_{300,4k,16k}.err` |
 | stage table, 64-token chunk (before grouped default) | S 127-134 ms, A 23.6-25.0 ms, E 370-374 ms, host-add 7.2 ms, total 530-539 ms | `c3_p300_async_prof.err` |
 
