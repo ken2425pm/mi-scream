@@ -879,7 +879,7 @@ void C3Engine::d2_draft(int anchor, int pos, int max_drafts, std::vector<int>& d
     embed(ids, 2, im.d2_hemb);
     im.d2_hctl[0] = pos;
     im.d2_hctl[1] = std::max(0, pos - (c3d::D2RING - c3d::D2BLK));
-    for (int c = 0; c < NCD; ++c) {
+    for (int c = 0; c < NCD; ++c) {   // launch both cards first, then sync both (the two blocks run concurrently)
         Impl::Card& cd = im.card[c];
         cudaSetDevice(cd.dev);
         cudaStream_t s = cd.st;
@@ -899,7 +899,10 @@ void C3Engine::d2_draft(int anchor, int pos, int max_drafts, std::vector<int>& d
                                 cudaMemcpyDeviceToHost, s);
             if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 gate copy", e));
         }
-        e = cudaStreamSynchronize(s);
+    }
+    for (int c = 0; c < NCD; ++c) {
+        cudaSetDevice(im.card[c].dev);
+        cudaError_t e = cudaStreamSynchronize(im.card[c].st);
         if (e != cudaSuccess) throw std::runtime_error(dev_err("d2 block sync", e));
     }
     const int vstep = (im.vocab_size + NCD - 1) / NCD;
