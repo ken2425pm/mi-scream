@@ -153,24 +153,31 @@ template <int TY>
 __device__ __forceinline__ void c3_wsub(const uint8_t* row, int s, float* w) {
     if constexpr (TY == T_Q5_1) {
         const uint8_t* p = row + (size_t) s * 24;
-        const float d = c3_h2f(*(const uint16_t*) p), m = c3_h2f(*(const uint16_t*) (p + 2));
-        uint32_t qh;
-        __builtin_memcpy(&qh, p + 4, 4);
-        const uint8_t* qs = p + 8;
+        uint2 a, c, d2;
+        __builtin_memcpy(&a, p, 8);                // d, m (f16), qh
+        __builtin_memcpy(&c, p + 8, 8);            // qs[0..7]
+        __builtin_memcpy(&d2, p + 16, 8);          // qs[8..15]
+        const float d = c3_h2f((uint16_t) a.x), m = c3_h2f((uint16_t) (a.x >> 16));
+        const uint32_t qh = a.y;
+        const uint32_t qw[4] = {c.x, c.y, d2.x, d2.y};
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            const uint8_t xb = qs[j];
-            const int q0 = (int) ((xb & 0x0Fu) | (((qh >> j) << 4) & 0x10u));
-            const int q1 = (int) ((xb >> 4) | ((qh >> (j + 12)) & 0x10u));
+            const unsigned byte = (qw[j >> 2] >> (8 * (j & 3))) & 0xFFu;
+            const int q0 = (int) ((byte & 0x0Fu) | (((qh >> j) & 1u) << 4));
+            const int q1 = (int) ((byte >> 4) | (((qh >> (j + 16)) & 1u) << 4));
             w[j] = d * (float) q0 + m;
             w[j + 16] = d * (float) q1 + m;
         }
     } else if constexpr (TY == T_Q8_0) {
         const uint8_t* p = row + (size_t) s * 34;
-        const float d = c3_h2f(*(const uint16_t*) p);
-        const int8_t* qs = (const int8_t*) (p + 2);
+        const uint16_t* h = (const uint16_t*) p;
+        const float d = c3_h2f(h[0]);
 #pragma unroll
-        for (int j = 0; j < 32; ++j) w[j] = d * (float) qs[j];
+        for (int j = 0; j < 16; ++j) {
+            const uint16_t wv = h[1 + j];
+            w[2 * j] = d * (float) (int8_t) (wv & 0xFFu);
+            w[2 * j + 1] = d * (float) (int8_t) (wv >> 8);
+        }
     } else {
         const int bb = s >> 3, u = s & 7;
         const int bs = (TY == T_Q4_K) ? 144 : 176;
@@ -190,13 +197,14 @@ __device__ __forceinline__ void c3_wsub(const uint8_t* row, int s, float* w) {
 }
 
 template <int TY>
-__global__ void __launch_bounds__(32) k_c3_moe_grow(const uint8_t* __restrict__ W, size_t exp_stride, size_t row_stride,
+__global__ void __launch_bounds__(256) k_c3_moe_grow(const uint8_t* __restrict__ W, size_t exp_stride, size_t row_stride,
                                                      const int* __restrict__ off, const float* __restrict__ xp,
-                                                     float* __restrict__ y, int n_out, int n_in) {
-    const int r = (int) blockIdx.x, e = (int) blockIdx.y;
+                                                     float* __restrict__ y, int n_out, int n_in, int relu2) {
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int r = (int) blockIdx.x * 8 + warp, e = (int) blockIdx.y;
+    if (r >= n_out) return;
     const int p0 = off[e], p1 = off[e + 1];
     if (p0 >= p1) return;
-    const int lane = (int) threadIdx.x;
     const int ns = n_in / 32;
     const uint8_t* row = W + (size_t) e * exp_stride + (size_t) r * row_stride;
     for (int pb = p0; pb < p1; pb += 8) {
@@ -225,7 +233,10 @@ __global__ void __launch_bounds__(32) k_c3_moe_grow(const uint8_t* __restrict__ 
                 float v = acc[i];
 #pragma unroll
                 for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                if (lane == 0) y[(size_t) (pb + i) * n_out + r] = v;
+                if (lane == 0) {
+                    if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; }
+                    y[(size_t) (pb + i) * n_out + r] = v;
+                }
             }
         }
     }
@@ -241,15 +252,14 @@ inline void c3_moe_prompt_grouped_w(const C3MoeW& w, const C3MoeWs& ws, const C3
     k_c3_router_topk<<<(unsigned) T, 128, 0, s>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, T);
     k_c3_route_tables<<<1, 128, 0, s>>>(ws.sel, T, g.off, g.cursor, g.ptok, g.ppos);
     k_c3_gather_rows<<<dim3((unsigned) np, (N + 255) / 256), 256, 0, s>>>(x, g.ptok, g.xp, N);
-    k_c3_moe_grow<T_Q5_1><<<dim3(C3_MO_FF, NEXP), 32, 0, s>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp, g.upg,
-                                                               C3_MO_FF, N);
-    k_c3_relu2<<<(unsigned) (((size_t) np * C3_MO_FF + 255) / 256), 256, 0, s>>>(g.upg, (size_t) np * C3_MO_FF);
+    k_c3_moe_grow<T_Q5_1><<<dim3(C3_MO_FF / 8, NEXP), 256, 0, s>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp, g.upg,
+                                                                   C3_MO_FF, N, 1);
     if (w.down_type == T_Q8_0)
-        k_c3_moe_grow<T_Q8_0><<<dim3(N, NEXP), 32, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
-                                                            g.dng, N, C3_MO_FF);
+        k_c3_moe_grow<T_Q8_0><<<dim3(N / 8, NEXP), 256, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
+                                                                 g.dng, N, C3_MO_FF, 0);
     else
-        k_c3_moe_grow<T_Q5_1><<<dim3(N, NEXP), 32, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
-                                                            g.dng, N, C3_MO_FF);
+        k_c3_moe_grow<T_Q5_1><<<dim3(N / 8, NEXP), 256, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
+                                                                 g.dng, N, C3_MO_FF, 0);
     c3_pgemm(T_Q8_0, w.sh_up, (size_t) N / 32 * 34, C3_MO_SH, N, x, ws.sh_up_out, T, st);
     k_c3_relu2<<<(unsigned) (((size_t) T * C3_MO_SH + 255) / 256), 256, 0, s>>>(ws.sh_up_out, (size_t) T * C3_MO_SH);
     c3_pgemm(T_Q8_0, w.sh_down, (size_t) C3_MO_SH / 32 * 34, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, st);

@@ -117,6 +117,8 @@ struct C3Engine::Impl {
     struct Card {
         int dev = 0;
         cudaStream_t st = nullptr;   // this card's stream (both cards run their block concurrently)
+        cudaStream_t st2 = nullptr;  // second stream: the shared expert beside the routed path (t_71b32e2b)
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
         L l[NL];
         // workspaces (MAXT rows)
         float *x = nullptr, *xn = nullptr, *y = nullptr;
@@ -183,6 +185,12 @@ void C3Engine::load(const std::string& path, int max_ctx) {
             if (e != cudaSuccess) throw std::runtime_error(dev_err("setdevice", e));
             e = cudaStreamCreate(&cd.st);
             if (e != cudaSuccess) throw std::runtime_error(dev_err("stream create", e));
+            e = cudaStreamCreateWithFlags(&cd.st2, cudaStreamNonBlocking);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("stream2 create", e));
+            e = cudaEventCreateWithFlags(&cd.ev0, cudaEventDisableTiming);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("event create", e));
+            e = cudaEventCreateWithFlags(&cd.ev1, cudaEventDisableTiming);
+            if (e != cudaSuccess) throw std::runtime_error(dev_err("event create", e));
         }
         im.hb[c].assign((size_t) C3Engine::PROMPT_CHUNK * N, 0.0f);   // [T][N] partial downloads (chunk-sized)
         auto up = [&](const void* src, size_t bytes) -> const uint8_t* { return dev_copy(cd.dev, src, bytes); };
@@ -488,7 +496,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 mws.expert_dn_stride = L.downExpStride;
                 if (pp && im.use_grouped) c3_moe_prompt_grouped_w(mw, mws, cd.g, cd.xn, cd.y, T, s);   // warp-per-row grouped body
                 else if (pp) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, s);
-                else c3_moe(mw, mws, cd.xn, cd.y, T, s);
+                else c3_moe(mw, mws, cd.xn, cd.y, T, s, (void*) cd.st2, (void*) cd.ev0, (void*) cd.ev1);
             }
             e = cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
             if (e != cudaSuccess) throw std::runtime_error(dev_err("y download", e));

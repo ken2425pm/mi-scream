@@ -363,14 +363,37 @@ int main(int argc, char** argv) {
             std::printf("  kernel %-16s %8.2f us a launch\n", label, ms_ * 1000.0 / 50); } while (0)
         C3MK("router_logits", (k_c3_router_logits<<<dim3(NEXP, 1), 256, 0, 0>>>(w.router, d_x, ws.logits, 1)));
         C3MK("router_topk", (k_c3_router_topk<<<1, 128, 0, 0>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, 1)));
-        C3MK("up_q5_1", (k_c3_gemv_q5_1<<<dim3(C3_MO_FF, 1, TOPK), 32, 0, 0>>>(w.up, ws.expert_up_stride, ws.sel, d_x, ws.up_out, C3_MO_FF, N, 1, 0)));
-        C3MK("relu2_up", (k_c3_relu2<<<(unsigned) ((TOPK * (size_t) C3_MO_FF + 255) / 256), 256, 0, 0>>>(ws.up_out, (size_t) TOPK * C3_MO_FF)));
-        C3MK("down_q8_0", (k_c3_gemv_q8_0<<<dim3(N, 1, TOPK), 32, 0, 0>>>(w.down, ws.expert_dn_stride, ws.sel, ws.up_out, ws.dn_out, N, C3_MO_FF, 1, 1)));
-        C3MK("sh_up_q8_0", (k_c3_gemv_q8_0<<<dim3(C3_MO_SH, 1, 1), 32, 0, 0>>>(w.sh_up, 0, nullptr, d_x, ws.sh_up_out, C3_MO_SH, N, 1, 0)));
-        C3MK("relu2_sh", (k_c3_relu2<<<(unsigned) (((size_t) C3_MO_SH + 255) / 256), 256, 0, 0>>>(ws.sh_up_out, (size_t) C3_MO_SH)));
-        C3MK("sh_down_q8_0", (k_c3_gemv_q8_0<<<dim3(N, 1, 1), 32, 0, 0>>>(w.sh_down, 0, nullptr, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, 1, 0)));
+        C3MK("up_q5_1", (c3_gemv_v2<T_Q5_1>(w.up, ws.expert_up_stride, ws.sel, d_x, ws.up_out, C3_MO_FF, N, 1, 0, 1, 0)));
+        C3MK("down_q8_0", (c3_gemv_v2<T_Q8_0>(w.down, ws.expert_dn_stride, ws.sel, ws.up_out, ws.dn_out, N, C3_MO_FF, 1, 1, 0, 0)));
+        C3MK("sh_up_q8_0", (c3_gemv_v2<T_Q8_0>(w.sh_up, 0, nullptr, d_x, ws.sh_up_out, C3_MO_SH, N, 1, 0, 1, 0)));
+        C3MK("sh_down_q8_0", (c3_gemv_v2<T_Q8_0>(w.sh_down, 0, nullptr, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, 1, 0, 0, 0)));
         C3MK("moe_sum", (k_c3_moe_sum<<<dim3((N + 255) / 256, 1), 256, 0, 0>>>(ws.wt, ws.dn_out, ws.sh_out, d_y, 1)));
 #undef C3MK
+    }
+    // (5) c3_moe with the shared expert on a second stream (the engine's t_71b32e2b path) vs the sequential call
+    {
+        cudaStream_t s2 = nullptr;
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        CK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming));
+        auto time_ref = [&](int it, bool streamed) {
+            c3_moe(w, ws, d_x, d_y, 1, 0, streamed ? (void*) s2 : nullptr, streamed ? (void*) ev0 : nullptr,
+                   streamed ? (void*) ev1 : nullptr);
+            CK(cudaDeviceSynchronize());
+            cudaEvent_t a, b; CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
+            CK(cudaEventRecord(a));
+            for (int i = 0; i < it; ++i)
+                c3_moe(w, ws, d_x, d_y, 1, 0, streamed ? (void*) s2 : nullptr, streamed ? (void*) ev0 : nullptr,
+                       streamed ? (void*) ev1 : nullptr);
+            CK(cudaEventRecord(b)); CK(cudaEventSynchronize(b));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, a, b));
+            CK(cudaEventDestroy(a)); CK(cudaEventDestroy(b));
+            return ms * 1000.0 / it;
+        };
+        const double ts = time_ref(50, false), tst = time_ref(50, true);
+        std::printf("c3_moe T=1: sequential %.2f us, shared-on-stream2 %.2f us (x%.2f)\n", ts, tst, ts / tst);
+        CK(cudaEventDestroy(ev0)); CK(cudaEventDestroy(ev1)); CK(cudaStreamDestroy(s2));
     }
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;

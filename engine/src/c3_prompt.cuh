@@ -112,15 +112,11 @@ inline void c3_moe_prompt(const C3MoeW& w, const C3MoeWs& ws, const float* x, fl
     cudaStream_t s = (cudaStream_t) st;
     c3_pgemm(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, st);
     k_c3_router_topk<<<(unsigned) T, 128, 0, s>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, T);
-    k_c3_gemv_q5_1<<<dim3(C3_MO_FF, (unsigned) T, TOPK), 32, 0, s>>>(w.up, ws.expert_up_stride, ws.sel, x, ws.up_out,
-                                                                    C3_MO_FF, N, T, 0);
-    k_c3_relu2<<<(unsigned) ((TOPK * (size_t) T * C3_MO_FF + 255) / 256), 256, 0, s>>>(ws.up_out, (size_t) TOPK * T * C3_MO_FF);
+    c3_gemv_v2<T_Q5_1>(w.up, ws.expert_up_stride, ws.sel, x, ws.up_out, C3_MO_FF, N, T, 0, 1, st);
     if (w.down_type == T_Q8_0)
-        k_c3_gemv_q8_0<<<dim3(N, (unsigned) T, TOPK), 32, 0, s>>>(w.down, ws.expert_dn_stride, ws.sel, ws.up_out, ws.dn_out,
-                                                                  N, C3_MO_FF, T, 1);
+        c3_gemv_v2<T_Q8_0>(w.down, ws.expert_dn_stride, ws.sel, ws.up_out, ws.dn_out, N, C3_MO_FF, T, 1, 0, st);
     else
-        k_c3_gemv_q5_1<<<dim3(N, (unsigned) T, TOPK), 32, 0, s>>>(w.down, ws.expert_dn_stride, ws.sel, ws.up_out, ws.dn_out,
-                                                                  N, C3_MO_FF, T, 1);
+        c3_gemv_v2<T_Q5_1>(w.down, ws.expert_dn_stride, ws.sel, ws.up_out, ws.dn_out, N, C3_MO_FF, T, 1, 0, st);
     c3_pgemm(T_Q8_0, w.sh_up, (size_t) N / 32 * 34, C3_MO_SH, N, x, ws.sh_up_out, T, st);
     k_c3_relu2<<<(unsigned) (((size_t) T * C3_MO_SH + 255) / 256), 256, 0, s>>>(ws.sh_up_out, (size_t) T * C3_MO_SH);
     c3_pgemm(T_Q8_0, w.sh_down, (size_t) C3_MO_SH / 32 * 34, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, st);
