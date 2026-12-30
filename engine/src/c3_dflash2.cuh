@@ -56,7 +56,7 @@ struct D2Card {
     float *cx = nullptr, *xin = nullptr, *kvb = nullptr;
     float *emb = nullptr, *x = nullptr, *xn = nullptr, *c = nullptr, *dyn = nullptr, *qkvb = nullptr, *ao = nullptr, *o = nullptr,
           *gub = nullptr, *h = nullptr, *part = nullptr, *hid = nullptr, *gout = nullptr, *logits = nullptr;
-    int *ctl = nullptr;
+    int *ctl = nullptr, *pos1 = nullptr;
     float* gpart = nullptr;
     std::vector<void*> allocs;
 };

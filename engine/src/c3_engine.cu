@@ -27,6 +27,7 @@
 #include "c3_moe.cuh"
 #include "c3_prompt.cuh"
 #include "c3_moe_grouped.cuh"
+#include "c3_dflash2.cuh"
 #include "gguf.hpp"
 
 namespace fnx {
@@ -89,6 +90,13 @@ struct C3Engine::Impl {
     bool pp_dense = true;     // stage 3 debug: prompt dense GEMMs (FNX_C3_PP_DENSE=0 -> decode gemv for dense)
     bool pp_moe = true;       // stage 3 debug: prompt MoE path (FNX_C3_PP_MOE=0 -> decode c3_moe for the MoE blocks)
     bool dev_resid = true;    // stage 4: T=1 decode keeps x on the device and sums the cards via pinned staging + events
+    // DFlash2 drafter (t_04818eee): loaded when FNX_C3_DFLASH2=<drafter gguf>; taps at blocks d2_taps[]
+    bool d2_on = false;
+    c3d::D2Card d2[NCD];
+    c3d::D2Conf d2conf;
+    int d2_taps[c3d::D2TAPS] = {21, 28, 35, 44, 50};
+    int d2_tap_of[NL];
+    int d2_mask = 18;
     cudaEvent_t evB[NCD] = {nullptr, nullptr};     // per-card: partial D2H done
     cudaEvent_t evRead[NCD] = {nullptr, nullptr};  // per-card: other card's partial read (H2D) done
     int eos = 11;
@@ -127,6 +135,7 @@ struct C3Engine::Impl {
         L l[NL];
         // workspaces (MAXT rows)
         float *x = nullptr, *xn = nullptr, *y = nullptr, *yo = nullptr;
+        float* d2t = nullptr;   // drafter tap rows [D2TAPS][PROMPT_CHUNK][N] of the current chunk
         float *U = nullptr, *xbc = nullptr, *ypre = nullptr, *mo = nullptr;
         float *q = nullptr, *kf = nullptr, *vf = nullptr, *ao = nullptr;
         float *rlog = nullptr, *rprob = nullptr, *rwt = nullptr;
@@ -433,6 +442,31 @@ void C3Engine::load(const std::string& path, int max_ctx) {
             cd.g.dng = (float*) dev_alloc(cd.dev, np * N * 4);
         }
     }
+    // DFlash2 drafter (t_04818eee): FNX_C3_DFLASH2=<drafter gguf>. Loaded on both cards (the drafter weights are
+    // replicated; the draft head is each card's output.weight vocabulary half). Taps at blocks 21/28/35/44/50.
+    std::fill(im.d2_tap_of, im.d2_tap_of + NL, -1);
+    if (const char* d2p = std::getenv("FNX_C3_DFLASH2"); d2p && d2p[0]) {
+        Gguf dg(d2p);
+        const c3d::D2Meta meta = c3d::d2c_check_meta(dg);
+        for (int k = 0; k < c3d::D2TAPS; ++k) {
+            im.d2_taps[k] = meta.taps[k];
+            im.d2_tap_of[meta.taps[k]] = k;
+        }
+        im.d2_mask = meta.mask_token;
+        im.d2conf.eps = meta.eps;
+        im.d2conf.rope_base = meta.rope_base;
+        const Tensor& ow = g.t("output.weight");
+        const int vstep = (im.vocab_size + NCD - 1) / NCD;
+        for (int c = 0; c < NCD; ++c) {
+            Impl::Card& cd = im.card[c];
+            const int v0 = c * vstep, vn = std::min(im.vocab_size, (c + 1) * vstep) - v0;
+            c3d::d2c_load(dg, cd.dev, im.d2[c], true, &ow, v0, vn);
+            cd.d2t = (float*) dev_alloc(cd.dev, (size_t) c3d::D2TAPS * C3Engine::PROMPT_CHUNK * N * 4);
+        }
+        im.d2_on = true;
+        std::fprintf(stderr, "c3 engine: dflash2 drafter %s loaded on %d cards (taps %d %d %d %d %d, mask %d)\n", d2p, NCD,
+                     im.d2_taps[0], im.d2_taps[1], im.d2_taps[2], im.d2_taps[3], im.d2_taps[4], im.d2_mask);
+    }
     cudaDeviceSynchronize();
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(dev_err("load", e));
@@ -542,6 +576,22 @@ void C3Engine::forward(float* xh, int pos0, int T) {
             else c3_moe(mw, mws, cd.xn, cd.y, T, s, (void*) cd.st2, (void*) cd.ev0, (void*) cd.ev1);
         }
     };
+    // DFlash2 drafter taps (t_04818eee): the layer input rows at blocks 21/28/35/44/50, then the chunk's ingest
+    auto d2_capture = [&](int c, int k, cudaStream_t s) {
+        Impl::Card& cd = im.card[c];
+        cudaMemcpyAsync(cd.d2t + (size_t) k * C3Engine::PROMPT_CHUNK * N, cd.x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, s);
+    };
+    auto d2_ingest_chunk = [&](int c, int pos0_, cudaStream_t s) {
+        Impl::Card& cd = im.card[c];
+        for (int t0 = 0; t0 < T; t0 += MAXT) {
+            const int n = std::min(MAXT, T - t0);
+            for (int k = 0; k < c3d::D2TAPS; ++k) {
+                const float* tp = cd.d2t + ((size_t) k * C3Engine::PROMPT_CHUNK + (size_t) t0) * N;
+                c3d::d2_fc(im.d2[c], im.d2[c].fck[k], tp, n, k > 0, s);
+            }
+            c3d::d2_ingest_at(im.d2conf, im.d2[c], im.d2[c].cx, n, pos0_ + t0, s);
+        }
+    };
     const bool devres = im.dev_resid && T == 1 && NCD == 2;
     if (devres) {
         // stage 4 decode: x stays on the device; per layer the two cards hand their partial through pinned staging with
@@ -561,8 +611,10 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 const Impl::L& L = cd.l[l];
                 cudaSetDevice(cd.dev);
                 cudaStream_t s = cd.st;
+                if (im.d2_on && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
                 c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
                 block(cd, L, kind, s);
+                if (im.d2_on && l == im.d2_taps[c3d::D2TAPS - 1]) d2_ingest_chunk(c, pos0, s);
                 if (l > 0) cudaStreamWaitEvent(s, im.evRead[1 - c], 0);   // the other card finished reading hy[c] (layer l-1)
                 cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
                 cudaEventRecord(im.evB[c], s);
@@ -607,8 +659,10 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 cudaStream_t s = cd.st;
                 cudaError_t e = cudaMemcpyAsync(cd.x, im.hx, nbytes, cudaMemcpyHostToDevice, s);
                 if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
+                if (im.d2_on && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
                 c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
                 block(cd, L, kind, s);
+                if (im.d2_on && l == im.d2_taps[c3d::D2TAPS - 1]) d2_ingest_chunk(c, pos0, s);
                 e = cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
                 if (e != cudaSuccess) throw std::runtime_error(dev_err("y download", e));
             }

@@ -65,7 +65,7 @@ inline D2Meta d2c_check_meta(Gguf& g) {
 }
 
 // load the drafter weights + allocate its buffers on one device; head_opt: the target's output head (whole vocab rows)
-inline void d2c_load(Gguf& g, int dev, D2Card& d, bool with_head, const Tensor* outw) {
+inline void d2c_load(Gguf& g, int dev, D2Card& d, bool with_head, const Tensor* outw, int head_row0 = 0, int head_nrows = -1) {
     d = D2Card();
     d.dev = dev;
     ck(cudaSetDevice(dev), "c3d: set");
@@ -105,7 +105,8 @@ inline void d2c_load(Gguf& g, int dev, D2Card& d, bool with_head, const Tensor* 
     d.hnorm = upload_f32(d, {&g.t("enc.output_norm.weight")}, N);
     d.onorm = upload_f32(d, {&g.t("output_norm.weight")}, N);
     if (with_head && outw) {
-        d.head = upload_rowseg(d, *outw, 0, (int) outw->nrows());
+        const int n0 = head_nrows > 0 ? head_nrows : (int) outw->nrows() - head_row0;
+        d.head = upload_rowseg(d, *outw, head_row0, n0);
         part_of(d.head);
     }
     d.kc = dnew<uint16_t>(d, (size_t) D2L * D2RING * D2KVD);
@@ -126,5 +127,17 @@ inline void d2c_load(Gguf& g, int dev, D2Card& d, bool with_head, const Tensor* 
     d.part = dnew<float>(d, (size_t) D2BLK * D2H * D2NP * (D2HD + 2));
     d.hid = dnew<float>(d, (size_t) D2BLK * N);
     d.ctl = dnew<int>(d, 4);
+    d.pos1 = dnew<int>(d, 1);
     d.gpart = dnew<float>(d, std::max<size_t>(part_max, 1));
+}
+
+__global__ void k_d2_setint(int* p, int v) { p[0] = v; }
+
+// d2_ingest with the start position as a scalar (sets d.pos1 on the stream, then the k/v store)
+inline void d2_ingest_at(const D2Conf& conf, const D2Card& d, const float* cx, int T, int pos0, void* st) {
+    k_d2_rms<<<T, 256, 0, S(st)>>>(cx, d.hnorm, d.xin, conf.eps);
+    gemv(d.kv_all, d.xin, N, d.kvb, D2L * 2 * D2KVD, T, d.gpart, S(st));
+    k_d2_setint<<<1, 1, 0, S(st)>>>(d.pos1, pos0);
+    k_d2_kvstore<<<dim3(D2L * D2KVH, T), D2HD, 0, S(st)>>>(d.kvb, D2L * 2 * D2KVD, d.kn_all, conf.eps, d.pos1, conf.rope_base,
+                                                           (__half*) d.kc, (__half*) d.vc);
 }
