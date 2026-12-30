@@ -24,9 +24,22 @@ static uint64_t fnv(const float* p, size_t n) {
     return h;
 }
 
+// selector row of a Q8_0 [vocab][256] table as D2RANK floats (as dflash2.cpp sel_row)
+static void sel_row(const Tensor* t, int id, float* out) {
+    const uint8_t* row = t->data + (size_t) id * t->row_bytes();
+    for (int b = 0; b < D2RANK / 32; ++b) {
+        uint16_t dh;
+        std::memcpy(&dh, row + b * 34, 2);
+        __half h; std::memcpy(&h, &dh, 2);
+        const float d = __half2float(h);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
+    }
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fprintf(stderr, "usage: %s drafter.gguf [iters]\n", argv[0]); return 2; }
+    if (argc < 2) { std::fprintf(stderr, "usage: %s drafter.gguf [iters] [target.gguf for the head/selector walk]\n", argv[0]); return 2; }
     const int iters = argc > 2 ? std::atoi(argv[2]) : 10;
+    const char* target_path = argc > 3 ? argv[3] : nullptr;
     Gguf g(argv[1]);
     // metadata gates
     const auto ck_num = [&](const char* key, long long want) {
@@ -116,7 +129,30 @@ int main(int argc, char** argv) {
     d.part = dnew<float>(d, (size_t) D2BLK * D2H * D2NP * (D2HD + 2));
     d.hid = dnew<float>(d, (size_t) D2BLK * N);
     d.ctl = dnew<int>(d, 4);
+    D2Mat head;            // the target's output head over the whole vocabulary (draft logits), when a target gguf is given
+    bool head_ok = false;
+    Gguf* gm = nullptr;
+    if (target_path) {
+        gm = new Gguf(target_path);
+        const Tensor& ow = gm->t("output.weight");
+        if (ow.type != T_Q8_0 || ow.ne[0] != N) { std::fprintf(stderr, "target output.weight: not [vocab][%d] Q8_0\n", N); return 2; }
+        head = upload(d, {&ow});
+        part_of(head);
+        head_ok = head.rows > 0 && head.cols == N;
+        std::printf("target head: %d x %d (vocab %d)\n", head.rows, head.cols, head.rows);
+    }
     d.gpart = dnew<float>(d, std::max<size_t>(part_max, 1));
+    float *d_tv1 = nullptr, *d_tv = nullptr, *d_logits = nullptr;
+    int *d_ti1 = nullptr, *d_ti = nullptr;
+    if (head_ok) {
+        const size_t nv = (size_t) head.rows;
+        d_logits = dnew<float>(d, (size_t) (D2BLK - 1) * nv);
+        d_tv1 = dnew<float>(d, (size_t) (D2BLK - 1) * D2TS * D2K);
+        d_ti1 = dnew<int>(d, (size_t) (D2BLK - 1) * D2TS * D2K);
+        d_tv = dnew<float>(d, (size_t) (D2BLK - 1) * D2K);
+        d_ti = dnew<int>(d, (size_t) (D2BLK - 1) * D2K);
+        d.gout = dnew<float>(d, (size_t) (D2BLK - 1) * D2RANK);
+    }
     std::printf("loaded: part_max %.2f MB, kv_all %d x %d, gu %d x %d, down %d x %d, fc[0] %d x %d\n", part_max * 4 / 1e6,
                 d.kv_all.rows, d.kv_all.cols, d.gu[0].rows, d.gu[0].cols, d.down[0].rows, d.down[0].cols, d.fck[0].rows, d.fck[0].cols);
 
@@ -174,6 +210,14 @@ int main(int argc, char** argv) {
             k_d2_conv<<<cg, 256>>>(d.o, d.dyn, d.mbase[il], 1, d.x, 1);
         }
         k_d2_rms<<<R - 1, 256>>>(d.x + N, d.onorm, d.hid, conf.eps);
+        if (head_ok) {
+            const int nv = head.rows;
+            gemv(head, d.hid, N, d_logits, nv, R - 1, d.gpart, 0);
+            const int span = (nv + D2TS - 1) / D2TS;
+            k_d2_top16<<<dim3(R - 1, D2TS), 128>>>(d_logits, nullptr, nv, nv, span, d_tv1, d_ti1);
+            k_d2_top16<<<dim3(R - 1, 1), 128>>>(d_tv1, d_ti1, D2TS * D2K, D2TS * D2K, D2TS * D2K, d_tv, d_ti);
+            gemv(d.selh, d.hid, N, d.gout, D2RANK, R - 1, d.gpart, 0);
+        }
         CK(cudaDeviceSynchronize());
     };
     auto grab = [&]() {
@@ -190,6 +234,39 @@ int main(int argc, char** argv) {
         if (std::memcmp(&y1[i], &y2[i], 4) != 0) { ++nbad; worst = std::max(worst, std::abs(y1[i] - y2[i])); }
     std::printf("block (T=%d anchor + %d mask, P=%d): hid chk %016llx, repeat mismatches %d (%.3e)\n", D2BLK, D2BLK - 1, CT,
                 (unsigned long long) fnv(y1.data(), y1.size()), nbad, worst);
+    if (head_ok) {
+        std::vector<float> htv((size_t) (D2BLK - 1) * D2K), hgate((size_t) (D2BLK - 1) * D2RANK);
+        std::vector<int> hti((size_t) (D2BLK - 1) * D2K);
+        CK(cudaMemcpy(htv.data(), d_tv, htv.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hti.data(), d_ti, hti.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hgate.data(), d.gout, hgate.size() * 4, cudaMemcpyDeviceToHost));
+        const Tensor* sp = &gm->t("selector_predecessor.weight");
+        const Tensor* sn = &gm->t("selector_successor.weight");
+        int prev = 1;   // a seed token for the walk's first <A[prev]>
+        std::printf("walk (anchor prev=%d):", prev);
+        for (int e = 0; e < D2BLK - 1; ++e) {
+            float A[D2RANK], B[D2RANK];
+            sel_row(sp, prev, A);
+            const float* gv = hgate.data() + (size_t) e * D2RANK;
+            for (int r = 0; r < D2RANK; ++r) A[r] *= gv[r];
+            std::vector<std::pair<float, int>> cand;
+            for (int k = 0; k < D2K; ++k) {
+                const int tok = hti[((size_t) 0 * D2BLK + e) * D2K + k];
+                if (tok < 0) continue;
+                sel_row(sn, tok, B);
+                float a = 0.0f;
+                for (int r = 0; r < D2RANK; ++r) a += A[r] * B[r];
+                cand.emplace_back(htv[((size_t) 0 * D2BLK + e) * D2K + k] + a, tok);
+            }
+            std::sort(cand.begin(), cand.end(), [](const std::pair<float, int>& x, const std::pair<float, int>& y) {
+                return x.first > y.first || (x.first == y.first && x.second < y.second);
+            });
+            if (cand.empty()) break;
+            std::printf(" [%d]=%d(%.3f, logit %.3f)", e, cand[0].second, cand[0].first, htv[((size_t) 0 * D2BLK + e) * D2K]);
+            prev = cand[0].second;
+        }
+        std::printf("\n");
+    }
     // double-precision host reference for block row 1 (hid row 0)
     const std::vector<double> href = h_ref_hid1(g, CT, htap, hemp, conf.eps, conf.rope_base);
     double worst_e = 0.0, refmax = 0.0;
