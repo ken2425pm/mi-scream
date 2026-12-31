@@ -218,6 +218,28 @@ __device__ __forceinline__ void c3_w4_rm(const uint8_t* row, int b, int k0, floa
         const float* p = ((const float*) row) + (size_t) b * 32 + k0;
 #pragma unroll
         for (int u = 0; u < 4; ++u) out[u] = p[u];
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+        // t_5ba5cab2 r4c: K-quant fast path: one superblock header + scale/min read a thread (c3_wval recomputed
+        // them 4x). Same expression d*sc*(float)q - dmn*sm -> bitwise equal to the c3_wval loop (bench check).
+        const int bb = b >> 3, u = b & 7;
+        const int bs = (TY == T_Q4_K) ? 144 : 176;
+        const uint8_t* p = row + (size_t) bb * bs;
+        const float d = c3_h2f(*(const uint16_t*) p), dmn = c3_h2f(*(const uint16_t*) (p + 2));
+        float sc, sm;
+        c3_scale_min_k4(u, p + 4, &sc, &sm);
+        const uint8_t* qs = p + ((TY == T_Q4_K) ? 16 : 48) + 32 * (u >> 1);
+        uint32_t wd;
+        __builtin_memcpy(&wd, qs + k0, 4);
+        uint32_t hw = 0;
+        if constexpr (TY == T_Q5_K) __builtin_memcpy(&hw, p + 16 + k0, 4);
+        const bool hi = (u & 1) != 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned byte = (unsigned) ((wd >> (8 * j)) & 0xFFu);
+            int q = hi ? (int) (byte >> 4) : (int) (byte & 0x0Fu);
+            if constexpr (TY == T_Q5_K) q += (int) (((hw >> (8 * j)) >> u) & 1u) << 4;
+            out[j] = d * sc * (float) q - dmn * sm;
+        }
     } else {
 #pragma unroll
         for (int u = 0; u < 4; ++u) out[u] = c3_wval<TY>(row, b, k0 + u);

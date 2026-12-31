@@ -15,6 +15,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <cuda_runtime.h>
 #include <vector>
 
 #include "../src/c3_engine.hpp"
@@ -115,6 +116,13 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         std::fprintf(stderr, "c3_serve: READY max_ctx %d eos %d vocab %d\n", max_ctx, eos, V);
 
+        // pinned host staging for the GEN buffers (lets forward() upload x asynchronously directly from it)
+        float* xh_pin = nullptr;
+        {
+            void* p_ = nullptr;
+            if (cudaHostAlloc(&p_, (size_t) fnx::C3Engine::PROMPT_CHUNK * fnx::N * sizeof(float), cudaHostAllocPortable) == cudaSuccess)
+                xh_pin = (float*) p_;
+        }
         std::string line;
         while (std::getline(std::cin, line)) {
             if (line.empty()) continue;
@@ -153,19 +161,21 @@ int main(int argc, char** argv) {
                 }
                 const int n = (int) ids.size();
                 eng.reset();
-                std::vector<float> xh((size_t) fnx::C3Engine::PROMPT_CHUNK * fnx::N);
+                std::vector<float> xh_v;
+                if (!xh_pin) xh_v.assign((size_t) fnx::C3Engine::PROMPT_CHUNK * fnx::N, 0.0f);
+                float* xh_d = xh_pin ? xh_pin : xh_v.data();
                 const double t0 = now_ms();
                 int pos = 0, lastT = 0;
                 int chunk = fnx::C3Engine::PROMPT_CHUNK;
                 { const char* e_ = std::getenv("FNX_C3_CHUNK"); if (e_ && e_[0]) { const int v_ = std::atoi(e_); if (v_ >= 1 && v_ <= fnx::C3Engine::PROMPT_CHUNK) chunk = v_; } }
                 for (; pos < n; pos += chunk) {
                     lastT = std::min(chunk, n - pos);
-                    eng.embed(&ids[(size_t) pos], lastT, xh.data());
-                    eng.forward(xh.data(), pos, lastT);
+                    eng.embed(&ids[(size_t) pos], lastT, xh_d);
+                    eng.forward(xh_d, pos, lastT);
                 }
                 const double prompt_ms = now_ms() - t0;
                 std::vector<float> lg;
-                eng.logits(xh.data() + (size_t) (lastT - 1) * fnx::N, lg);
+                eng.logits(xh_d + (size_t) (lastT - 1) * fnx::N, lg);
                 const double td = now_ms();
                 if (std::getenv("FNX_C3_LOGITS")) {
                     std::vector<std::pair<float,int>> tv;
@@ -208,10 +218,10 @@ int main(int argc, char** argv) {
                             btoks.push_back(tok);
                             for (int d : drafts) btoks.push_back(d);
                             eng.tok_snap_en(true);
-                            eng.embed(btoks.data(), k + 1, xh.data());
-                            eng.forward(xh.data(), pos, k + 1);
+                            eng.embed(btoks.data(), k + 1, xh_d);
+                            eng.forward(xh_d, pos, k + 1);
                             eng.tok_snap_en(false);
-                            eng.logits_multi(xh.data(), k + 1, lgm);
+                            eng.logits_multi(xh_d, k + 1, lgm);
                             for (int r = 0; r < k; ++r) {
                                 const int c = argmax_row(&lgm[(size_t) r * (size_t) V]);
                                 if (c == drafts[(size_t) r]) ++m; else break;
@@ -243,10 +253,10 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         ++generated;
                         if (generated >= (int) max_new) break;
-                        eng.embed(&tok, 1, xh.data());
-                        eng.forward(xh.data(), pos, 1);
+                        eng.embed(&tok, 1, xh_d);
+                        eng.forward(xh_d, pos, 1);
                         pos += 1;
-                        eng.logits(xh.data(), lg);
+                        eng.logits(xh_d, lg);
                     }
                 } else {
                     int tok = pick_token(lg, temp, seed, top_k, 0);
@@ -256,9 +266,9 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         ++generated;
                         if (generated >= (int) max_new) { finish = "length"; break; }
-                        eng.embed(&tok, 1, xh.data());
-                        eng.forward(xh.data(), n + generated - 1, 1);
-                        eng.logits(xh.data(), lg);
+                        eng.embed(&tok, 1, xh_d);
+                        eng.forward(xh_d, n + generated - 1, 1);
+                        eng.logits(xh_d, lg);
                         tok = pick_token(lg, temp, seed, top_k, generated);
                     }
                 }

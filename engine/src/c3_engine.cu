@@ -5,6 +5,9 @@
 // Two cards, one process: device 0 and device 1. Per block l of the 52 (kind from C3_KIND: S Mamba-2, A attention,
 // E MoE): x -> rmsnorm(attn_norm) -> card 0 and card 1 sublayer partials -> host y = x + p0 + p1. Decode window T <= 16.
 // KV-head-per-card attention (C3-6): each card holds the whole cache of its own KV head. All weights resident.
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include "c3_engine.hpp"
 
 #include <cmath>
@@ -32,6 +35,79 @@
 
 namespace fnx {
 
+namespace {
+// t_0? t_5ba5cab2 r4a: parallel host add of the two cards' partials. The prompt path's host-add stage measured
+// 31 ms a 256-token chunk as one scalar loop (memory-bound single core); persistent pool of 7 workers + caller.
+struct C3AddPool {
+    int nth = 0;
+    std::vector<std::thread> th;
+    std::mutex mu;
+    std::condition_variable cv, cv_done;
+    unsigned long gen = 0;
+    int done = 0;
+    bool stop = false;
+    float* x = nullptr;
+    const float* a = nullptr;
+    const float* b = nullptr;
+    size_t n = 0;
+    static void range(float* x_, const float* a_, const float* b_, size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) x_[i] += a_[i] + b_[i];
+    }
+    C3AddPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        nth = hw > 8 ? 7 : (hw > 1 ? (int) hw - 1 : 0);
+        for (int i = 0; i < nth; ++i) th.emplace_back([this, i] { work(i); });
+    }
+    ~C3AddPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++gen;
+        }
+        cv.notify_all();
+        for (auto& t : th) if (t.joinable()) t.join();
+    }
+    void work(int id) {
+        unsigned long seen = 0;
+        for (;;) {
+            float* x_; const float *a_, *b_; size_t n_;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop || gen != seen; });
+                if (stop) return;
+                seen = gen;
+                x_ = x; a_ = a; b_ = b; n_ = n;
+            }
+            const size_t i0 = n_ * (size_t) id / (size_t) (nth + 1);
+            const size_t i1 = n_ * (size_t) (id + 1) / (size_t) (nth + 1);
+            range(x_, a_, b_, i0, i1);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (++done == nth) cv_done.notify_one();
+            }
+        }
+    }
+    void run(float* x_, const float* a_, const float* b_, size_t n_) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            x = x_; a = a_; b = b_; n = n_; done = 0;
+            ++gen;
+        }
+        cv.notify_all();
+        range(x_, a_, b_, n_ * (size_t) nth / (size_t) (nth + 1), n_);
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&] { return done == nth; });
+    }
+};
+inline void c3_host_add(float* x, const float* a, const float* b, size_t n) {
+    if (n < 32768) {
+        for (size_t i = 0; i < n; ++i) x[i] += a[i] + b[i];
+        return;
+    }
+    static C3AddPool pool;
+    pool.run(x, a, b, n);
+}
+}  // namespace
 namespace {
 
 constexpr int NCD = 2;               // the 2-card plan (the split tables are for two cards)
@@ -711,7 +787,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
         if (e != cudaSuccess) throw std::runtime_error(dev_err("x download", e));
     } else {
         for (int l = 0; l < NL; ++l) {
-            std::memcpy(im.hx, xh, nbytes);   // pinned staging for the upload
+            // upload directly from the caller's buffer (c3_serve passes pinned memory; pageable callers copy sync)
             const int kind = c3_is_ssm(l) ? 0 : (c3_is_attn(l) ? 1 : 2);
             const double t0 = im.prof ? c3_now_ms() : 0.0;
             // enqueue both cards (each on its own stream), then sync once: the cards work concurrently
@@ -720,7 +796,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 const Impl::L& L = cd.l[l];
                 cudaSetDevice(cd.dev);
                 cudaStream_t s = cd.st;
-                cudaError_t e = cudaMemcpyAsync(cd.x, im.hx, nbytes, cudaMemcpyHostToDevice, s);
+                cudaError_t e = cudaMemcpyAsync(cd.x, xh, nbytes, cudaMemcpyHostToDevice, s);
                 if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
                 if (im.d2_on && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
                 c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
@@ -737,7 +813,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
             const double t1 = im.prof ? c3_now_ms() : 0.0;
             const float* p0 = im.hy[0];
             const float* p1 = im.hy[1];
-            for (size_t i = 0; i < n; ++i) xh[i] += p0[i] + p1[i];
+            c3_host_add(xh, p0, p1, n);
             if (im.prof) {
                 im.prof_ms[kind] += t1 - t0;
                 im.prof_n[kind] += 1;
