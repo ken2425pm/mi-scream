@@ -1279,7 +1279,7 @@ void Engine::prefill_alloc() {
         pf_card_bytes = 0;
         pf_carve = pf_lend_ ? &pf_ranges_[(size_t) c] : nullptr;
         Pf* p = new Pf;
-        p->sel_split = NCARD == 2 && env_int("FNX_PF_SEL_SPLIT", 0) != 0;
+        p->sel_split = NCARD == 2 && env_int("FNX_PF_SEL_SPLIT", 1) != 0;   // default on (524k A/B, goal t_23afd7e9); FNX_PF_SEL_SPLIT=0 turns it off
         p->sel_min = (int) env_int("FNX_PF_SEL_SPLIT_MIN", 131072);
         if (p->sel_split && c == 0) std::fprintf(stderr, "fnx: FNX_PF_SEL_SPLIT: prompt groups' QSA selection halved between the cards from %d positions on\n", p->sel_min);
         ckb(cublasCreate(&p->blas), "create");
