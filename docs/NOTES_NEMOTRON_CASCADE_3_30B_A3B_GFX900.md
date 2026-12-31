@@ -167,10 +167,10 @@ pre-grouped-default/attention v2).
 | decode, short context, 8 greedy tokens | 22.4 ms a token = 44.6 tok/s | `c3_9_async.log` |
 | decode at 4K depth | 24.9 ms a token = 40.2 tok/s (41.0 with grouped MoE default) | `c3_9_async.log`, `c3_9_default.log` |
 | decode at 32K depth (NIAH answer) | **43.8 tok/s** (160 ms / 7 tokens) with attention v2 (13.9 before) | `c3_niah32k_v2.log` |
-| prompt read 4K (4,239-token needle) | **15.61 s** = 271.5 tok/s on the stage-3+4 binary; 16.45 s on stage 2; 26.07 s on MoE v2; answer `crimson-heron-4821` | `c3_s34_full.log`, `c3_moev3_full.log`, `c3_moe_v2_full.log` |
-| prompt read 16K (NIAH prose, prefill_long, n=3) | **244.5 tok/s** (243.3-245.6), sclk 1142/1114 MHz on the stage-3+4 binary; 236.8 on stage 2; 154.0 on MoE v2 | `c3_prefill_long_s34.out`, `c3_prefill_long_moev3.out` |
-| prompt read 32K (NIAH prose, prefill_long, n=3) | **230.2 tok/s** (229.6-231.0), sclk 1149/1119 MHz on the stage-3+4 binary; 223.1 on stage 2; 148.3 on MoE v2 | `c3_prefill_long_s34.out`, `c3_prefill_long_moev3.out` |
-| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | 245.9 / 267.8 / 265.2 tok/s on the stage-3+4 binary (241.3 / 259.6 / 256.6 on stage 2; 150.3 / 161.5 / 160.2 on MoE v2) | `c3_perf_125w_s34.out`, `c3_perf_125w_moev3.out` |
+| prompt read 4K (4,239-token needle) | **8.74 s** = 485.3 tok/s on the prefill binary (`a90c9dd`; chunk 256 + p8 MoE + pgemm32); 11.37 s (372.9) round 1; 15.61 s = 271.5 tok/s on the stage-3+4 binary; answer `crimson-heron-4821` | `c3_r2_4k.out`, `c3_pref_4k.out`, `c3_s34_full.log` |
+| prompt read 16K (NIAH prose, prefill_long, n=3) | **442.2 tok/s** (441.9-442.4), sclk 1196/1173 MHz on the prefill binary (`a90c9dd`); 344.5 round 1; 244.5 (243.3-245.6), sclk 1142/1114 on the stage-3+4 binary | `c3_prefill_long_r2.out`, `c3_prefill_long_pref.out`, `c3_prefill_long_s34.out` |
+| prompt read 32K (NIAH prose, prefill_long, n=3) | **399.0 tok/s** (399.0-400.1), sclk 1201/1178 MHz on the prefill binary (`a90c9dd`); 317.5 round 1; 230.2 (229.6-231.0), sclk 1149/1119 on the stage-3+4 binary | `c3_prefill_long_r2.out`, `c3_prefill_long_pref.out`, `c3_prefill_long_s34.out` |
+| filler prefill 100 / 1k / 4k (legacy cell, 3 reps) | **394.0 / 496.7 / 492.6 tok/s** on the prefill binary (`a90c9dd`; G7 62.05); 312.9 / 374.3 / 375.3 round 1; 250.8 / 267.3 / 268.1 on the DFlash2 build; 245.9 / 267.8 / 265.2 on the stage-3+4 binary | `c3_perf_125w_r2.out`, `c3_perf_125w_pref.out`, `c3_perf_125w_d2.out`, `c3_perf_125w_s34.out` |
 | 500-item accuracy, 125 W, fast prompt path | gsm8k **208/500 (41.6 %)** md5 `9bb70197…` (111,758 tok); mmlu **239/500 (47.8 %)** md5 `e189d3e5…` (3,598 tok) | `c3_accuracy_500_default.json`, `c3_11_acc500.log` |
 | 500-item accuracy, 125 W, decode path (`FNX_C3_PROMPT=0`) | gsm8k **212/500 (42.4 %)** md5 `49f7a5de…`; mmlu **242/500 (48.4 %)** md5 `b629971a…` | `c3_accuracy_500_decode.json` |
 | prompt read 300 tokens | 2.185 s | `c3_9_default.log` |
@@ -183,6 +183,8 @@ pre-grouped-default/attention v2).
 | stage table, prompt 64-token chunk (attention v2, before t_9d5f19bd) | per token: 300 tok 7.24 ms (S 2.07 / A 0.39 / E 4.66 / add 0.12); 4k 7.31 (S 2.03 / A 0.54 / E 4.62); 16k 7.85 (S 2.04 / A 1.08 / E 4.60 / add 1.7 %); 16k prompt 133.0 s = 127.5 tok/s; attention per chunk 24 -> 111 ms across 16k (MoE and Mamba flat) | `c3_prof_{300,4k,16k}.err` |
 | decode T=1, greedy | stage-3+4 binary: 13.27 ms/token greedy (849.4 ms/64, 75.35 tok/s; temp 0.8 62.68 tok/s); devres off 14.97 ms (67.66 / 56.07) — the device-resident decode step removed the per-layer host sync/upload/add. Stage table at 300 ctx (devres off prof, unchanged in stage 3): S 5.1 / A 1.5 / E 5.8 / add 0.14 = 12.5 ms — 52 layers x ~70 us was host round-trip, not kernel time | `c3_decode_diag_s34.out`, `c3_decode_diag_s34_off.out`, `c3_prof_s34_off.err` |
 | stage table, 64-token chunk (before grouped default) | S 127-134 ms, A 23.6-25.0 ms, E 370-374 ms, host-add 7.2 ms, total 530-539 ms | `c3_p300_async_prof.err` |
+
+**Prefill speed (t_6abfc5e4, 2026-12-31; binary `14d7f48…`, commit `a90c9dd`; receipt `ref/card_prefill_receipt.md`)**: PROMPT_CHUNK 64 -> 256, adaptive P4/8/12/16 grouped-MoE kernel (bitwise == p4; bench T=256 1.38x) and a 32x32-tile prompt GEMM `k_c3_pgemm32` dispatched from `c3_pgemm16` for T>=32 (bitwise == pgemm16; bench T=256 x1.8-3.15: ssm_in 6142->2154 us). 16K prefill 243.0 -> 442.2 tok/s, 32K 229.9 -> 399.0, filler 1k 267.3 -> 496.7, 4k needle 15.61 -> 8.74 s. Stage split at 16k per 256-token chunk (prof-on): S 114 / A 147 / E 328 / add 32-50 ms (was S 264 / A 168 / E 624 / add 31 at 4x64). Prompt outputs bitwise equal round to round; 300-token prompt == decode path; GSM8K 40 md5 re-baselined `4210d5d3` -> `ad55849c` (13/40 both; item 10 only: its 65-token prompt at chunk 64 put token 65 through the T=1 decode path, at chunk 256 through the prompt path; p4/p8 A/B shows the kernel is neutral). NIAH 16K/32K PASS ('1159-AB', '6690-RK'). Switches: FNX_C3_CHUNK (<= PROMPT_CHUNK), FNX_C3_P8_MIN (default 48; 99999 = p4). Next levers: E 52 % again (P-ladder tail, Q5_1 dequant ALU), attention A 23 % at 16k.
 
 Not measured / not published: 500+500 GSM8K+MMLU at 75 W (measured at 125 W above; the 75 W cap needs root), any
 512K prompt or 512K depth decode (the depth kernel now exists: 12.4 ms a call, 74 ms/token for the 6 layers at
@@ -229,5 +231,5 @@ build-gfx900-c3/c3_serve --serve --native /media/ken/data/llm/Nemotron-Labs-Casc
   --max-context 32768
 ```
 
-Switches: `FNX_C3_PROMPT=0` decode-style GEMVs for prompt chunks; `FNX_C3_GROUPED=0` ungrouped prompt MoE;
+Switches: `FNX_C3_PROMPT=0` decode-style GEMVs for prompt chunks; `FNX_C3_GROUPED=0` ungrouped prompt MoE; `FNX_C3_CHUNK=<n>` <= PROMPT_CHUNK prompt chunk (256); `FNX_C3_P8_MIN=<t>` adaptive grouped kernel threshold (48; 99999 = p4);
 `FNX_C3_PROF=1` prints per-block-kind ms (S/A/E/host-add) per forward call on stderr.
