@@ -156,8 +156,10 @@ int main(int argc, char** argv) {
                 std::vector<float> xh((size_t) fnx::C3Engine::PROMPT_CHUNK * fnx::N);
                 const double t0 = now_ms();
                 int pos = 0, lastT = 0;
-                for (; pos < n; pos += fnx::C3Engine::PROMPT_CHUNK) {
-                    lastT = std::min(fnx::C3Engine::PROMPT_CHUNK, n - pos);
+                int chunk = fnx::C3Engine::PROMPT_CHUNK;
+                { const char* e_ = std::getenv("FNX_C3_CHUNK"); if (e_ && e_[0]) { const int v_ = std::atoi(e_); if (v_ >= 1 && v_ <= fnx::C3Engine::PROMPT_CHUNK) chunk = v_; } }
+                for (; pos < n; pos += chunk) {
+                    lastT = std::min(chunk, n - pos);
                     eng.embed(&ids[(size_t) pos], lastT, xh.data());
                     eng.forward(xh.data(), pos, lastT);
                 }

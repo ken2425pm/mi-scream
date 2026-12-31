@@ -42,7 +42,7 @@ static double nrm_rel(const std::vector<float>& a, const std::vector<float>& b) 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s ref/c3_moe_weights.bin [iters]\n", argv[0]); return 2; }
     const int iters = argc > 2 ? std::atoi(argv[2]) : 10;
-    const int TMAX = 128;
+    const int TMAX = 256;
     bool pass = true;
     Rng rng;
 
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
     for (auto& v : hX) v = rng.gauss();
     CK(cudaMemcpy(d_x, hX.data(), hX.size() * 4, cudaMemcpyHostToDevice));
 
-    for (int T : {8, 16, 32, 64, 128}) {
+    for (int T : {8, 16, 32, 64, 128, 256}) {
         c3_moe(w, ws, d_x, d_y1, T, 0);
         CK(cudaDeviceSynchronize());
         c3_moe_prompt_grouped(w, ws, g, d_x, d_y2, T, 0);
@@ -172,11 +172,28 @@ int main(int argc, char** argv) {
             CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
             return ms * 1000.0 / it;
         };
-        const int it = T >= 64 ? (iters / 2 + 1) : iters;
+        // adaptive p8 kernel: bitwise same as p4 (checksum), timing
+        c3_moe_prompt_grouped_w8(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y6((size_t) T * N);
+        CK(cudaMemcpy(y6.data(), d_y2, y6.size() * 4, cudaMemcpyDeviceToHost));
+        const bool p8same = fnv(y6.data(), y6.size()) == fnv(y4.data(), y4.size());
+        const double diffp8 = nrm_rel(y6, y4);
+        if (diffp8 > 2e-5) pass = false;
+        const int it = T >= 128 ? (iters / 3 + 1) : (T >= 64 ? (iters / 2 + 1) : iters);
         const double td = time_it(0, it), tg = time_it(1, it), tw = time_it(2, it);
-        std::printf("T=%3d  tile %.2e warp %.2e (vs decode) tables %s warp-chk %016llx %s | decode %8.1f us  tile-grp %8.1f us x%.2f  warp-grp %8.1f us x%.2f\n",
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        for (int q = 0; q < 2; ++q) c3_moe_prompt_grouped_w8(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(e0));
+        for (int i = 0; i < it; ++i) c3_moe_prompt_grouped_w8(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        float ms8 = 0; CK(cudaEventElapsedTime(&ms8, e0, e1));
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        const double t8 = ms8 * 1000.0 / it;
+        std::printf("T=%3d  tile %.2e warp %.2e (vs decode) tables %s warp-chk %016llx %s | decode %8.1f us  tile-grp %8.1f us x%.2f  warp-grp %8.1f us x%.2f  p8 %8.1f us x%.2f bitwise=%s\n",
                     T, diff, diffw, perm ? "ok" : "BAD", (unsigned long long) fnv(y4.data(), y4.size()),
-                    stablew ? "stable" : "UNSTABLE", td, tg, td / tg, tw, td / tw);
+                    stablew ? "stable" : "UNSTABLE", td, tg, td / tg, tw, td / tw, t8, td / t8, p8same ? "yes" : "no");
     }
     // per-kernel breakdown of c3_moe_prompt_grouped_w at T=64 (each launch timed alone)
     {
@@ -200,6 +217,8 @@ int main(int argc, char** argv) {
         G3MK("sh_up_pg16", 30, (c3_pgemm16(T_Q8_0, w.sh_up, (size_t) N / 32 * 34, C3_MO_SH, N, d_x, ws.sh_up_out, T, 1, 0)));
         G3MK("sh_down_pg16", 30, (c3_pgemm16(T_Q8_0, w.sh_down, (size_t) C3_MO_SH / 32 * 34, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, 0, 0)));
         G3MK("sum_ppos", 50, (k_c3_moe_sum_ppos<<<dim3((N + 255) / 256, (unsigned) T), 256, 0, 0>>>(ws.wt, g.dng, ws.sh_out, g.ppos, d_y2, T)));
+        G3MK("p8_up_q5_1", 20, (k_c3_moe_p8<T_Q5_1><<<dim3(C3_MO_FF / 32, NEXP), 128, 0, 0>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp, g.upg, C3_MO_FF, N, 1)));
+        G3MK("p8_down_q8_0", 20, (k_c3_moe_p8<T_Q8_0><<<dim3(N / 32, NEXP), 128, 0, 0>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg, g.dng, N, C3_MO_FF, 0)));
 #undef G3MK
     }
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");

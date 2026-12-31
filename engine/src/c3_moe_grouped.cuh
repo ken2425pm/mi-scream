@@ -358,4 +358,168 @@ inline void c3_moe_prompt_grouped_w(const C3MoeW& w, const C3MoeWs& ws, const C3
     k_c3_moe_sum_ppos<<<dim3((N + 255) / 256, (unsigned) T), 256, 0, s>>>(ws.wt, g.dng, ws.sh_out, g.ppos, y, T);
 }
 
+
+// ---- t_6abfc5e4 prefill: adaptive 4/8-pair grouped pass, 8-value dequant helper, float4 shared stores -----------------
+// Same per-cell accumulation order as k_c3_moe_p4 (kk ascending inside each 32-value block, blocks ascending): the
+// outputs are bitwise identical to p4 (bench checksum equal). Buckets > 4 pairs take an 8-pair pass (each thread
+// holds row r and two pairs, sharing the row's ws loads across both); buckets <= 4 keep the 4-pair pass.
+template <int TY>
+__device__ __forceinline__ void c3_moe_deq8(const uint8_t* wrow, int nb, int b, int sub, float* out) {
+    const int c = b >> 5, i = b & 31;
+    const int r_ = nb - 32 * c;
+    const int nc = r_ < 32 ? r_ : 32;
+    const int wk0 = sub * 8;
+    if constexpr (TY == T_Q5_1) {
+        const int base = 768 * c;
+        const uint8_t* pa = wrow + base + 8 * i;
+        const __half2 hdm = *reinterpret_cast<const __half2*>(pa);
+        const float d = __low2float(hdm), mm = __high2float(hdm);
+        uint32_t qh;
+        __builtin_memcpy(&qh, pa + 4, 4);
+        const uint8_t* qs = wrow + base + c3_pad16(8 * nc) + 16 * i;
+        const bool hi = (wk0 >= 16);
+        const int j0 = hi ? (wk0 - 16) : wk0;
+        uint2 ww;
+        __builtin_memcpy(&ww, qs + j0, 8);
+        const uint32_t sh = qh >> wk0;
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const unsigned byte = (unsigned) (((u < 4 ? ww.x : ww.y) >> (8 * (u & 3))) & 0xFFu);
+            const int nib = hi ? (int) (byte >> 4) : (int) (byte & 0x0Fu);
+            const int qv = nib | (int) ((sh >> u) & 1u) << 4;
+            out[u] = d * (float) qv + mm;
+        }
+    } else {
+        const int base = 1088 * c;
+        const float d = __half2float(*reinterpret_cast<const __half*>(wrow + base + 2 * i));
+        const uint8_t* qs = wrow + base + c3_pad16(2 * nc) + 32 * i + wk0;
+        uint2 ww;
+        __builtin_memcpy(&ww, qs, 8);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const uint32_t word = (u < 4) ? ww.x : ww.y;
+            const int qb = (int) (int8_t) ((word >> (8 * (u & 3))) & 0xFFu);
+            out[u] = d * (float) qb;
+        }
+    }
+}
+
+template <int TY, int P>
+__device__ __forceinline__ void c3_moe_pass(const uint8_t* wrow, int nb, const float* xp, float* y, int n_out,
+                                            int pb, int m, float (*xs)[36], float (*ws)[36], int tid, int row, int sub,
+                                            int relu2) {
+    constexpr int NP = P / 4;              // pairs a thread (sub = 0..3 -> pairs NP*sub + i)
+    const int r = tid >> 2;
+    const int wk0 = sub * 8;
+    float acc[NP];
+#pragma unroll
+    for (int i = 0; i < NP; ++i) acc[i] = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < NP; ++u) {
+            const int idx = tid + u * 128;
+            const int p_ = idx >> 5, k_ = idx & 31;
+            xs[p_][k_] = (p_ < m) ? xp[(size_t) (pb + p_) * (size_t) (nb * 32) + (size_t) b * 32 + k_] : 0.0f;
+        }
+        float wv[8];
+        if (wrow) c3_moe_deq8<TY>(wrow, nb, b, sub, wv);
+        else {
+#pragma unroll
+            for (int u = 0; u < 8; ++u) wv[u] = 0.0f;
+        }
+        {
+            float* wdst = ws[r] + wk0;
+            *(float4*) (wdst) = make_float4(wv[0], wv[1], wv[2], wv[3]);
+            *(float4*) (wdst + 4) = make_float4(wv[4], wv[5], wv[6], wv[7]);
+        }
+        __syncthreads();
+        if (row < n_out) {
+            const float* wrp = ws[r];
+#pragma unroll
+            for (int kk = 0; kk < 32; kk += 4) {
+                const float4 w4 = *(const float4*) (wrp + kk);
+#pragma unroll
+                for (int i = 0; i < NP; ++i) {
+                    const float4 x4 = *(const float4*) (xs[NP * sub + i] + kk);
+                    acc[i] += w4.x * x4.x;
+                    acc[i] += w4.y * x4.y;
+                    acc[i] += w4.z * x4.z;
+                    acc[i] += w4.w * x4.w;
+                }
+            }
+        }
+    }
+    if (row < n_out) {
+#pragma unroll
+        for (int i = 0; i < NP; ++i) {
+            const int p_ = NP * sub + i;
+            if (p_ < m) {
+                float v = acc[i];
+                if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; }
+                y[(size_t) (pb + p_) * n_out + row] = v;
+            }
+        }
+    }
+}
+
+template <int TY>
+__global__ void __launch_bounds__(128) k_c3_moe_p8(const uint8_t* __restrict__ W, size_t exp_stride, size_t row_stride,
+                                                   const int* __restrict__ off, const float* __restrict__ xp,
+                                                   float* __restrict__ y, int n_out, int n_in, int relu2) {
+    __shared__ __align__(16) float xs[16][36];
+    __shared__ __align__(16) float ws[32][36];
+    const int e = (int) blockIdx.y;
+    const int p0 = off[e], p1 = off[e + 1];
+    if (p0 >= p1) return;
+    const int r0 = (int) blockIdx.x * 32;
+    const int tid = (int) threadIdx.x;
+    const int r = tid >> 2, sub = tid & 3;
+    const int row = r0 + r;
+    const int nb = n_in >> 5;
+    const uint8_t* We = W + (size_t) e * exp_stride;
+    const uint8_t* wrow = (row < n_out) ? We + (size_t) row * row_stride : nullptr;
+    int pb = p0;
+    while (pb < p1) {
+        const int rem = p1 - pb;
+        if (rem > 12) {
+            const int m = rem < 16 ? rem : 16;
+            c3_moe_pass<TY, 16>(wrow, nb, xp, y, n_out, pb, m, xs, ws, tid, row, sub, relu2);
+            pb += m;
+        } else if (rem > 8) {
+            c3_moe_pass<TY, 12>(wrow, nb, xp, y, n_out, pb, rem, xs, ws, tid, row, sub, relu2);
+            pb += rem;
+        } else if (rem > 4) {
+            const int m = rem < 8 ? rem : 8;
+            c3_moe_pass<TY, 8>(wrow, nb, xp, y, n_out, pb, m, xs, ws, tid, row, sub, relu2);
+            pb += m;
+        } else {
+            c3_moe_pass<TY, 4>(wrow, nb, xp, y, n_out, pb, rem, xs, ws, tid, row, sub, relu2);
+            pb += rem;
+        }
+    }
+}
+
+// grouped MoE block with the adaptive p8 kernel (same router/tables/gather/shared/sum as grouped_w)
+inline void c3_moe_prompt_grouped_w8(const C3MoeW& w, const C3MoeWs& ws, const C3MoeG& g, const float* x, float* y,
+                                     int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    const int np = T * TOPK;
+    c3_pgemm16(T_F32, (const uint8_t*) w.router, (size_t) N * 4, NEXP, N, x, ws.logits, T, 0, st);
+    k_c3_router_topk<<<(unsigned) T, 128, 0, s>>>(ws.logits, w.bias, ws.sel, ws.wt, ws.probs, T);
+    k_c3_route_tables<<<1, 128, 0, s>>>(ws.sel, T, g.off, g.cursor, g.ptok, g.ppos);
+    k_c3_gather_rows<<<dim3((unsigned) np, (N + 255) / 256), 256, 0, s>>>(x, g.ptok, g.xp, N);
+    k_c3_moe_p8<T_Q5_1><<<dim3(C3_MO_FF / 32, NEXP), 128, 0, s>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp,
+                                                                 g.upg, C3_MO_FF, N, 1);
+    if (w.down_type == T_Q8_0)
+        k_c3_moe_p8<T_Q8_0><<<dim3(N / 32, NEXP), 128, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
+                                                               g.dng, N, C3_MO_FF, 0);
+    else
+        k_c3_moe_p8<T_Q5_1><<<dim3(N / 32, NEXP), 128, 0, s>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg,
+                                                               g.dng, N, C3_MO_FF, 0);
+    c3_pgemm16(T_Q8_0, w.sh_up, C3_MO_SHUP_ROW_SOA, C3_MO_SH, N, x, ws.sh_up_out, T, 1, st, 1);
+    c3_pgemm16(T_Q8_0, w.sh_down, C3_MO_SHDN_ROW_SOA, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, 0, st, 1);
+    k_c3_moe_sum_ppos<<<dim3((N + 255) / 256, (unsigned) T), 256, 0, s>>>(ws.wt, g.dng, ws.sh_out, g.ppos, y, T);
+}
+
 }  // namespace fnx

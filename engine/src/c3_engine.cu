@@ -86,6 +86,7 @@ struct C3Engine::Impl {
     int max_ctx = 32768;
     float eps = 1e-5f;
     bool use_prompt = true;   // C3-9 prompt GEMMs for chunks T > 1 (FNX_C3_PROMPT=0 forces the decode path)
+    int p8_min = 48;          // smallest T using the adaptive p-tile grouped MoE kernel (FNX_C3_P8_MIN; 99999 = p4)
     bool use_grouped = true;  // C3-9 warp-per-row grouped MoE expert prompt GEMM (x1.20..x1.74 at T>=32; FNX_C3_GROUPED=0 turns it off)
     int pp_min = 2;           // smallest T that takes the prompt dense GEMM path (FNX_C3_PP_MIN; 9 -> verify batches use decode gemv)
     int ppm_min = 2;          // smallest T that takes the prompt MoE path (prompt chunks unchanged; verify batches bypass the prompt path via tok_snap)
@@ -188,7 +189,8 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     c3_print_plan(plan, stderr);
     im.eps = (float) g.f(std::string("nemotron_h_moe.") + "attention.layer_norm_rms_epsilon");
     { const char* e_ = std::getenv("FNX_C3_PROMPT"); im.use_prompt = !(e_ && e_[0] == '0' && e_[1] == 0); }
-    { const char* e_ = std::getenv("FNX_C3_GROUPED"); im.use_grouped = !(e_ && e_[0] == '0' && e_[1] == 0); }   // warp-body grouped MoE is the default for prompt chunks (x1.40 @T=64); FNX_C3_GROUPED=0 disables
+    { const char* e_ = std::getenv("FNX_C3_GROUPED"); im.use_grouped = !(e_ && e_[0] == '0' && e_[1] == 0); }
+    { const char* e_ = std::getenv("FNX_C3_P8_MIN"); if (e_ && e_[0]) im.p8_min = std::atoi(e_); }   // warp-body grouped MoE is the default for prompt chunks (x1.40 @T=64); FNX_C3_GROUPED=0 disables
     { const char* e_ = std::getenv("FNX_C3_PROF"); im.prof = (e_ && e_[0] == '1'); }
     { const char* e_ = std::getenv("FNX_C3_DEVRES"); if (e_ && e_[0] == '0') im.dev_resid = false; }
     { const char* e_ = std::getenv("FNX_C3_PP_DENSE"); if (e_ && e_[0] == '0') im.pp_dense = false; }
@@ -629,7 +631,10 @@ void C3Engine::forward(float* xh, int pos0, int T) {
             mws.sh_out = cd.shout;
             mws.expert_up_stride = (size_t) C3_MO_FF * C3_MO_UP_ROW_SOA;
             mws.expert_dn_stride = L.downExpStride;
-            if (ppm && im.use_grouped) c3_moe_prompt_grouped_w(mw, mws, cd.g, cd.xn, cd.y, T, s);   // warp-per-row grouped body
+            if (ppm && im.use_grouped) {   // grouped body: adaptive p-tile kernel from T>=p8_min (bitwise same as p4 in the bench)
+                if (T >= im.p8_min) c3_moe_prompt_grouped_w8(mw, mws, cd.g, cd.xn, cd.y, T, s);
+                else c3_moe_prompt_grouped_w(mw, mws, cd.g, cd.xn, cd.y, T, s);
+            }
             else if (ppm) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, s);
             else c3_moe(mw, mws, cd.xn, cd.y, T, s, (void*) cd.st2, (void*) cd.ev0, (void*) cd.ev1);
         }

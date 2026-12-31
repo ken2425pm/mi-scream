@@ -11,7 +11,7 @@ namespace fnx {
 
 class C3Engine {
 public:
-    static constexpr int PROMPT_CHUNK = 64;   // tokens per prompt window (C3-9: chunked prefill; decode windows are 1)
+    static constexpr int PROMPT_CHUNK = 256;  // tokens per prompt window (C3-9: chunked prefill; decode windows are 1; 64->256 t_6abfc5e4: MoE buckets amortize the dequant)
 
     C3Engine();
     ~C3Engine();
