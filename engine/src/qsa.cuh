@@ -180,7 +180,9 @@ constexpr int QSA_TILE_FAR = 16384;    // pools
 __host__ __device__ __forceinline__ int qsa_tile_rows(int T, int nv) {
     if (T <= 2) return 1;
     if (T <= 4) return T * nv <= 45000 ? 1 : 4;
-    if (T > 16) return 4;
+    // a prompt's group: 8 rows a thread (P = 2) from 131k positions on — 13-15 % faster than 4 there (qsa_bench11, 2026-12-31,
+    // warm clock, T=128/256: 4.5 -> 3.85 ms at pos 491,300); 4 nearer, where 8 is no faster (0.4 ms both at 32,700)
+    if (T > 16) return nv >= 32768 ? 8 : 4;
     if (nv >= ((((T - 1) >> 2) & 1) ? 24576 : 81920)) return 8;   // T 5..8 and 13..16: two tiles of 4 become one of 8
     if (nv >= QSA_TILE_FAR) return 4;
     const int h = (nv + 1) / 2;   // threads a tile of 2 pools a thread keeps busy
@@ -278,6 +280,30 @@ __global__ void __launch_bounds__(256) k_idx_score_a(const float* __restrict__ q
             if (RMAX >= 8) idx_score_tile<8, 2>(qs, pooled, g, scores, max_pools, t0, rows, p0, nvm, j0, step);
             break;
     }
+}
+
+// FNX_QSA_TP (goal t_23afd7e9): a prompt group's scorer with the tile shape (R rows, P pools a thread) chosen on the host instead
+// of qsa_tile_rows's rule — the same tile math as k_idx_score_a and the same scores bit for bit (both run idx_score_tile<R, P>).
+// For T > 16 only; a shape with R rows needs R a power of two and the host's grid at least next_pow2(T).
+template <int R, int P>
+__global__ void __launch_bounds__(256) k_idx_score_tp(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
+                                                      float* __restrict__ scores, int max_pools, const int* pos0p, int T) {
+    const int pos0 = *pos0p;
+    int lr = 0;
+    for (int r = R; r > 1; r >>= 1) ++lr;
+    const int tiles = (T + R - 1) >> lr;
+    const int lb = (31 - __clz((int) gridDim.x)) - (32 - __clz(tiles - 1));
+    const int ti = blockIdx.x >> lb, bi = blockIdx.x & ((1 << lb) - 1);
+    if (ti >= tiles) return;
+    const int t0 = ti * R, rows = min(R, T - t0), p0 = pos0 + t0;
+    const int nvm = (p0 + rows) / QSA_POOL;
+    if (nvm <= QSA_TOP || bi * (int) blockDim.x * P >= nvm) return;
+    __shared__ float qs[R * QSA_HEADS * QSA_DIM];
+    for (int k = threadIdx.x; k < R * QSA_HEADS * QSA_DIM; k += blockDim.x)
+        qs[k] = k < rows * QSA_HEADS * QSA_DIM ? q[(size_t) t0 * QSA_HEADS * QSA_DIM + k] : 0.f;
+    __syncthreads();
+    const int j0 = (bi * (int) blockDim.x + (int) threadIdx.x) * P, step = ((int) blockDim.x << lb) * P;
+    idx_score_tile<R, P>(qs, pooled, g, scores, max_pools, t0, rows, p0, nvm, j0, step);
 }
 
 // FNX_QSA_STAGE (qsa_stage.inc, 29 Nov 2026): a decode window's indexer scores with the visible blocks' keys staged in

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -1551,6 +1552,18 @@ static bool qsa_score_tiles(const float* q, const __half* pl, const KvPages& g, 
     int nb = 1;
     while (nb < T) nb <<= 1;
     while (nb < 256 && nb < T * ((max_pools + 255) / 256)) nb <<= 1;
+    // FNX_QSA_TP="R,P" (goal t_23afd7e9): a prompt group's tile shape forced for the A/B; an unknown shape falls through
+    if (T > 16) {
+        static const char* const tp = std::getenv("FNX_QSA_TP");
+        if (tp) {
+            int R = 0, P = 0;
+            if (std::sscanf(tp, "%d,%d", &R, &P) == 2) {
+#define FNX_TP(r, p) if (R == r && P == p) { k_idx_score_tp<r, p><<<nb, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T); return true; }
+                FNX_TP(4, 2) FNX_TP(8, 2) FNX_TP(4, 1) FNX_TP(8, 1)
+#undef FNX_TP
+            }
+        }
+    }
     if (T <= 2) k_idx_score_a<1><<<nb, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
     else if (T <= 4) k_idx_score_a<4><<<nb, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
     else k_idx_score_a<8><<<nb, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
