@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s weights.bin [iters]\n", argv[0]); return 2; }
     const int iters = argc > 2 ? std::atoi(argv[2]) : 200;
     const auto w = load_w(argv[1]);
-    const int MAXT = 64;
+    const int MAXT = 256;
     Rng rng;
     std::vector<float> hU((size_t) MAXT * C3_MB_DPROJ);
     for (auto& v : hU) v = rng.gauss();
@@ -243,6 +243,54 @@ int main(int argc, char** argv) {
     const double t1 = time_it(1, iters), t16 = time_it(16, iters / 4 + 1);
     std::printf("Mamba-2 call: T=1 %6.2f us, T=16 %6.2f us (%.2f us a token at 16)\n", t1, t16, t16 / 16);
     std::printf("per token: 23 Mamba-2 layers x %.2f us (T=1) = %.2f ms\n", t1, 23 * t1 / 1000.0);
+    {
+        // T=256: whole-call timing, per-kernel breakdown, and parallel-conv checksum vs sequential at T=64/256
+        const int T = 256;
+        const double t256 = time_it(T, 4);
+        std::printf("Mamba-2 call: T=256 %8.1f us (%.2f us a token)\n", t256, t256 / T);
+        auto tk = [&](auto fn, int it) {
+            cudaEvent_t a, c; CK(cudaEventCreate(&a)); CK(cudaEventCreate(&c));
+            fn(); CK(cudaDeviceSynchronize());
+            CK(cudaEventRecord(a)); for (int i = 0; i < it; ++i) fn(); CK(cudaEventRecord(c));
+            CK(cudaEventSynchronize(c)); float ms = 0; CK(cudaEventElapsedTime(&ms, a, c));
+            CK(cudaEventDestroy(a)); CK(cudaEventDestroy(c));
+            return ms * 1000.0 / it;
+        };
+        const double kc = tk([&]() { k_c3_mamba_conv<<<(C3_MB_CONVCH + 255) / 256, 256, 0, 0>>>(dU, dw[0].cw, dw[0].cb, dCS, dX, T, nullptr); }, 20);
+        const double kcp = tk([&]() { k_c3_mamba_conv_p<<<dim3((unsigned) T, (C3_MB_CONVCH + 255) / 256), 256, 0, 0>>>(dU, dw[0].cw, dw[0].cb, dCS, dX, T, nullptr); }, 20);
+        const double ksc = tk([&]() { k_c3_mamba_scan<<<C3_MB_HEADS, 256, 0, 0>>>(dU, dX, dw[0].A, dw[0].D, dw[0].dtb, dS, dY, T, nullptr); }, 20);
+        const double kscp = tk([&]() { k_c3_mamba_scan_p<<<C3_MB_HEADS, 256, 0, 0>>>(dU, dX, dw[0].A, dw[0].D, dw[0].dtb, dS, dY, T, nullptr); }, 20);
+        const double ksc5 = tk([&]() { k_c3_mamba_scan_w512<<<C3_MB_HEADS, 512, 0, 0>>>(dU, dX, dw[0].A, dw[0].D, dw[0].dtb, dS, dY, T, nullptr); }, 20);
+        std::printf("  T=256 scan variants: scan %7.1f us  scan_p %7.1f us  scan_w512 %7.1f us\n", ksc, kscp, ksc5);
+        // scan timing vs T (scaling check): T=1/16/64/256
+        for (int Ts : {1, 16, 64, 256}) {
+            const double u = tk([&]() { k_c3_mamba_scan<<<C3_MB_HEADS, 256, 0, 0>>>(dU, dX, dw[0].A, dw[0].D, dw[0].dtb, dS, dY, Ts, nullptr); }, 20);
+            std::printf("    scan T=%3d: %8.1f us (%.2f us a token)\n", Ts, u, u / Ts);
+        }
+        const double knm = tk([&]() { k_c3_mamba_norm<<<dim3((unsigned) T, C3_MB_GROUPS), 256, 0, 0>>>(dU, dY, dw[0].nw, dO, T, eps); }, 20);
+        std::printf("  T=256 kernels: conv seq %7.1f us  conv_p %7.1f us  scan %7.1f us  norm %7.1f us\n", kc, kcp, ksc, knm);
+        // bitwise: sequential conv (old kernel) vs c3_mamba's T>=32 path at T=256
+        CK(cudaMemset(dS, 0, nS * 4)); CK(cudaMemset(dCS, 0, nCS * 4));
+        c3_mamba(dU, dw[0].cw, dw[0].cb, dw[0].A, dw[0].D, dw[0].dtb, dw[0].nw, dS, dCS, dX, dY, dO, T, eps, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> o1((size_t) T * C3_MB_X), cs1(nCS), s1(nS);
+        CK(cudaMemcpy(o1.data(), dO, o1.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(cs1.data(), dCS, nCS * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s1.data(), dS, nS * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemset(dS, 0, nS * 4)); CK(cudaMemset(dCS, 0, nCS * 4));
+        // old path: sequential conv
+        k_c3_mamba_conv<<<(C3_MB_CONVCH + 255) / 256, 256, 0, 0>>>(dU, dw[0].cw, dw[0].cb, dCS, dX, T, nullptr);
+        k_c3_mamba_scan<<<C3_MB_HEADS, 256, 0, 0>>>(dU, dX, dw[0].A, dw[0].D, dw[0].dtb, dS, dY, T, nullptr);
+        k_c3_mamba_norm<<<dim3((unsigned) T, C3_MB_GROUPS), 256, 0, 0>>>(dU, dY, dw[0].nw, dO, T, eps);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> o2((size_t) T * C3_MB_X), cs2(nCS), s2(nS);
+        CK(cudaMemcpy(o2.data(), dO, o2.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(cs2.data(), dCS, nCS * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(s2.data(), dS, nS * 4, cudaMemcpyDeviceToHost));
+        const bool eq = fnv(o1.data(), o1.size()) == fnv(o2.data(), o2.size()) && fnv(cs1.data(), cs1.size()) == fnv(cs2.data(), cs2.size());
+        std::printf("  T=256 conv_p path == sequential path (out+CS) bitwise=%s\n", eq ? "yes" : "NO");
+        if (!eq) pass = false;
+    }
     std::printf("RESULT: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

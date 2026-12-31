@@ -82,7 +82,7 @@ static double nrm_rel(const std::vector<float>& got, const std::vector<double>& 
 
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 10;
-    const int MAXN = 32768 + 64, TMAX = 64, N0 = 300;
+    const int MAXN = 32768 + 256, TMAX = 256, N0 = 300;
     Rng rng;
     bool pass = true;
     int8_t *dK, *dV; uint16_t *dKS, *dVS;
@@ -271,6 +271,42 @@ int main(int argc, char** argv) {
             timeit(T, nkv, false, u2);
             std::printf("T=%2d n_kv=%6d : v3 %8.1f us (%5.1f us a token) | v2 %8.1f us (%5.1f us a token) | v2/v3 = %.2f\n",
                         T, nkv, u3, u3 / T, u2, u2 / T, u2 / u3);
+        }
+        // v4 (2 query rows a warp) vs v3: bitwise + timing at T=256 and T=64
+        for (int T : {64, 256}) {
+            for (int nkv : {4096, 16384, 32768}) {
+                const int pos0 = nkv - T;
+                const int it = nkv >= 16384 ? 3 : iters;
+                // buffers for v4 outputs
+                c3_attn3_prompt(dQ, dK, dKS, dV, dVS, dO, pos0, T, 0);
+                CK(cudaDeviceSynchronize());
+                std::vector<float> o3((size_t) T * C3_AT_HEADS * C3_AT_HD);
+                CK(cudaMemcpy(o3.data(), dO, o3.size() * 4, cudaMemcpyDeviceToHost));
+                c3_attn3_prompt2(dQ, dK, dKS, dV, dVS, dO, pos0, T, 0);
+                CK(cudaDeviceSynchronize());
+                std::vector<float> o4((size_t) T * C3_AT_HEADS * C3_AT_HD);
+                CK(cudaMemcpy(o4.data(), dO, o4.size() * 4, cudaMemcpyDeviceToHost));
+                const bool same = fnv(o3.data(), o3.size()) == fnv(o4.data(), o4.size());
+                double mx = 0;
+                for (size_t i = 0; i < o3.size(); ++i) mx = std::fmax(mx, std::fabs((double) o3[i] - o4[i]));
+                auto t4 = [&](bool v4, double& us) {
+                    if (v4) c3_attn3_prompt2(dQ, dK, dKS, dV, dVS, dO, pos0, T, 0);
+                    else c3_attn3_prompt(dQ, dK, dKS, dV, dVS, dO, pos0, T, 0);
+                    CK(cudaDeviceSynchronize());
+                    CK(cudaEventRecord(e0));
+                    for (int k = 0; k < it; ++k) {
+                        if (v4) c3_attn3_prompt2(dQ, dK, dKS, dV, dVS, dO, pos0, T, 0);
+                        else c3_attn3_prompt(dQ, dK, dKS, dV, dVS, dO, pos0, T, 0);
+                    }
+                    CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+                    float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+                    us = ms * 1000.0 / it;
+                };
+                double u3 = 0, u4 = 0;
+                t4(false, u3); t4(true, u4);
+                std::printf("T=%3d n_kv=%6d : v4 %8.1f us vs v3 %8.1f us  x%.2f  bitwise=%s maxdiff=%.3g\n", T, nkv, u4, u3, u3 / u4, same ? "yes" : "NO", mx);
+                if (!same && mx > 0) pass = false;
+            }
         }
         CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
     }

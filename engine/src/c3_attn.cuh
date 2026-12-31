@@ -441,6 +441,131 @@ __global__ void __launch_bounds__(NTH) k_c3_attn_prompt(
     }
 }
 
+// ---- t_5ba5cab2 r3c: 2 query rows a warp (TQ=16, 256 threads = 8 warps; hw = row A 0..7, hw+8 = row B). The
+// key tile's float4 reads in the dot and the V-tile reads in the value pass are shared by the two rows; per-row
+// arithmetic keeps the exact v3 order (same tile sequence, same dot/softmax/shuffle expressions) -> bitwise equal.
+template <int TQ, int NTH>
+__global__ void __launch_bounds__(NTH) k_c3_attn_prompt2(
+        const float* __restrict__ q, const int8_t* __restrict__ K, const uint16_t* __restrict__ KS,
+        const int8_t* __restrict__ V, const uint16_t* __restrict__ VS, float* __restrict__ out, int pos0, int T) {
+    constexpr int E = (C3_ATP_TK * C3_AT_HD) / NTH;
+    extern __shared__ float sm[];
+    float* qs = sm;                                          // [TQ][128]
+    float* ts = sm + TQ * C3_AT_HD;                          // [32][132]
+    const int tid = (int) threadIdx.x, hw = tid >> 5, lane = tid & 31;
+    const int h = (int) blockIdx.y;
+    const int t0 = (int) blockIdx.x * TQ;
+    const int rA = hw, rB = hw + (TQ / 2);
+    const int tA = t0 + rA, tB = t0 + rB;
+    const int nkvA = tA < T ? pos0 + tA + 1 : 0;
+    const int nkvB = tB < T ? pos0 + tB + 1 : 0;
+    const int tmax = t0 + TQ < T ? t0 + TQ : T;
+    const int nkv_max = pos0 + tmax;
+    {   // stage the q tile: 2 float4 a thread (NTH=256, TQ=16)
+        for (int i = 0; i < (TQ * C3_AT_HD) / (NTH * 4); ++i) {
+            const int idx = (tid + i * NTH) * 4, r = idx / C3_AT_HD, d = idx % C3_AT_HD;
+            if (r < tmax - t0)
+                *(float4*) (qs + r * C3_AT_HD + d) =
+                    *(const float4*) (q + (((size_t) (t0 + r)) * C3_AT_HEADS + h) * C3_AT_HD + d);
+        }
+    }
+    __syncthreads();
+    float accA[4] = {0.0f, 0.0f, 0.0f, 0.0f}, accB[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float mA = -INFINITY, lA = 0.0f, mB = -INFINITY, lB = 0.0f;
+    for (int k0 = 0; k0 < nkv_max; k0 += C3_ATP_TK) {
+        c3_atp_stage<E>(K, KS, ts, k0, nkv_max, tid);
+        __syncthreads();
+        const float* qrA = qs + rA * C3_AT_HD;
+        const float* qrB = qs + rB * C3_AT_HD;
+        const float* kr = ts + lane * C3_ATP_LD;
+        float sA0 = 0.0f, sA1 = 0.0f, sA2 = 0.0f, sA3 = 0.0f;
+        float sB0 = 0.0f, sB1 = 0.0f, sB2 = 0.0f, sB3 = 0.0f;
+#pragma unroll 8
+        for (int d = 0; d < C3_AT_HD; d += 4) {
+            const float4 kv = *(const float4*) (kr + d);
+            const float4 qvA = *(const float4*) (qrA + d);
+            const float4 qvB = *(const float4*) (qrB + d);
+            sA0 += qvA.x * kv.x; sA1 += qvA.y * kv.y; sA2 += qvA.z * kv.z; sA3 += qvA.w * kv.w;
+            sB0 += qvB.x * kv.x; sB1 += qvB.y * kv.y; sB2 += qvB.z * kv.z; sB3 += qvB.w * kv.w;
+        }
+        float sA = (sA0 + sA1) + (sA2 + sA3);
+        float sB = (sB0 + sB1) + (sB2 + sB3);
+        sA = (k0 + lane < nkvA) ? sA * (1.0f / sqrtf((float) C3_AT_HD)) : -INFINITY;
+        sB = (k0 + lane < nkvB) ? sB * (1.0f / sqrtf((float) C3_AT_HD)) : -INFINITY;
+        float mxA = sA, mxB = sB;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            mxA = fmaxf(mxA, __shfl_xor_sync(0xffffffffu, mxA, o));
+            mxB = fmaxf(mxB, __shfl_xor_sync(0xffffffffu, mxB, o));
+        }
+        const float mnA = fmaxf(mA, mxA), mnB = fmaxf(mB, mxB);
+        float pA = 0.0f, corrA = 0.0f, pB = 0.0f, corrB = 0.0f;
+        if (mnA > -INFINITY) {
+            corrA = (mA > -INFINITY) ? expf(mA - mnA) : 0.0f;
+            pA = (sA > -INFINITY) ? expf(sA - mnA) : 0.0f;
+        }
+        if (mnB > -INFINITY) {
+            corrB = (mB > -INFINITY) ? expf(mB - mnB) : 0.0f;
+            pB = (sB > -INFINITY) ? expf(sB - mnB) : 0.0f;
+        }
+        float psumA = pA, psumB = pB;
+#pragma unroll
+        for (int o = 16; o; o >>= 1) {
+            psumA += __shfl_xor_sync(0xffffffffu, psumA, o);
+            psumB += __shfl_xor_sync(0xffffffffu, psumB, o);
+        }
+        lA = lA * corrA + psumA;
+        lB = lB * corrB + psumB;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { accA[j] *= corrA; accB[j] *= corrB; }
+        mA = mnA; mB = mnB;
+        __syncthreads();
+        c3_atp_stage<E>(V, VS, ts, k0, nkv_max, tid);
+        __syncthreads();
+        float pvA[4] = {0.0f, 0.0f, 0.0f, 0.0f}, pvB[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float* vr = ts + 4 * lane;
+#pragma unroll 4
+        for (int k = 0; k < C3_ATP_TK; ++k) {
+            const float pkA = __shfl(pA, k, 32);
+            const float pkB = __shfl(pB, k, 32);
+            const float4 vv = *(const float4*) (vr + k * C3_ATP_LD);
+            pvA[0] += pkA * vv.x; pvA[1] += pkA * vv.y; pvA[2] += pkA * vv.z; pvA[3] += pkA * vv.w;
+            pvB[0] += pkB * vv.x; pvB[1] += pkB * vv.y; pvB[2] += pkB * vv.z; pvB[3] += pkB * vv.w;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { accA[j] += pvA[j]; accB[j] += pvB[j]; }
+        __syncthreads();
+    }
+    if (tA < T) {
+        *(float4*) (out + (((size_t) tA) * C3_AT_HEADS + h) * C3_AT_HD + 4 * lane) =
+            make_float4(accA[0] / lA, accA[1] / lA, accA[2] / lA, accA[3] / lA);
+    }
+    if (tB < T) {
+        *(float4*) (out + (((size_t) tB) * C3_AT_HEADS + h) * C3_AT_HD + 4 * lane) =
+            make_float4(accB[0] / lB, accB[1] / lB, accB[2] / lB, accB[3] / lB);
+    }
+}
+
+inline void c3_attn3_prompt(const float* q, const int8_t* K, const uint16_t* KS, const int8_t* V,
+                            const uint16_t* VS, float* out, int pos0, int T, void* st);
+
+// v4 prompt launcher (T >= 48: TQ=16 / 256 threads, 2 rows a warp); smaller T stays on the TQ=8 v3 kernel
+inline void c3_attn3_prompt2(const float* q, const int8_t* K, const uint16_t* KS, const int8_t* V,
+                             const uint16_t* VS, float* out, int pos0, int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    constexpr int TQ = 16, NTH = 256;
+    constexpr int SHM = (TQ * C3_AT_HD + C3_ATP_TK * C3_ATP_LD) * 4;
+    k_c3_attn_prompt2<TQ, NTH><<<dim3((unsigned) ((T + TQ - 1) / TQ), C3_AT_HEADS), NTH, SHM, s>>>(q, K, KS, V, VS, out, pos0, T);
+}
+
+inline void c3_attn4(const float* q, const float* kf, const float* vf, int8_t* K, uint16_t* KS, int8_t* V,
+                     uint16_t* VS, float* out, int pos0, int T, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    k_c3_kv_write<<<dim3((unsigned) T, 2), 128, 0, s>>>(kf, vf, K, KS, V, VS, pos0, T);
+    if (T >= 48) c3_attn3_prompt2(q, K, KS, V, VS, out, pos0, T, st);
+    else c3_attn3_prompt(q, K, KS, V, VS, out, pos0, T, st);
+}
+
 // launch only the prompt kernel, choosing the instantiation by T (T >= 48: TQ=16 / 512 threads)
 inline void c3_attn3_prompt(const float* q, const int8_t* K, const uint16_t* KS, const int8_t* V,
                             const uint16_t* VS, float* out, int pos0, int T, void* st) {

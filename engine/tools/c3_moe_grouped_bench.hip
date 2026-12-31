@@ -212,6 +212,24 @@ int main(int argc, char** argv) {
         const double t8b = ms8b * 1000.0 / it;
         std::printf("       p8b %8.1f us (x%.2f vs p8) bitwise_p8=%s\n", t8b, t8 / t8b, p8bsame ? "yes" : "NO");
         if (!p8bsame) pass = false;
+        // 64-row tile, 2 rows a thread (p8c): bitwise vs p8b + timing
+        c3_moe_prompt_grouped_w8c(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> y8((size_t) T * N);
+        CK(cudaMemcpy(y8.data(), d_y2, y8.size() * 4, cudaMemcpyDeviceToHost));
+        const bool p8csame = fnv(y8.data(), y8.size()) == fnv(y7.data(), y7.size());
+        if (!p8csame) { float mx = 0; for (size_t i = 0; i < y8.size(); ++i) mx = std::fmax(mx, std::fabs(y8[i] - y7[i])); std::printf("p8c differs from p8b maxdiff %.3g\n", mx); }
+        cudaEvent_t e4, e5; CK(cudaEventCreate(&e4)); CK(cudaEventCreate(&e5));
+        for (int q = 0; q < 2; ++q) c3_moe_prompt_grouped_w8c(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(e4));
+        for (int i = 0; i < it; ++i) c3_moe_prompt_grouped_w8c(w, ws, g, d_x, d_y2, T, 0);
+        CK(cudaEventRecord(e5)); CK(cudaEventSynchronize(e5));
+        float ms8c = 0; CK(cudaEventElapsedTime(&ms8c, e4, e5));
+        CK(cudaEventDestroy(e4)); CK(cudaEventDestroy(e5));
+        const double t8c = ms8c * 1000.0 / it;
+        std::printf("       p8c %8.1f us (x%.2f vs p8b) bitwise_p8b=%s\n", t8c, t8b / t8c, p8csame ? "yes" : "NO");
+        if (!p8csame) pass = false;
     }
     // per-kernel breakdown of c3_moe_prompt_grouped_w at T=64 (each launch timed alone)
     {
@@ -262,6 +280,8 @@ int main(int argc, char** argv) {
         G4MK("p8_down", 10, (k_c3_moe_p8<T_Q8_0><<<dim3(N / 32, NEXP), 128, 0, 0>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg, g.dng, N, C3_MO_FF, 0)));
         G4MK("p8b_up", 10, (k_c3_moe_p8b<T_Q5_1><<<dim3(C3_MO_FF / 32, NEXP), 128, 0, 0>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp, g.upg, C3_MO_FF, N, 1)));
         G4MK("p8b_down", 10, (k_c3_moe_p8b<T_Q8_0><<<dim3(N / 32, NEXP), 128, 0, 0>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg, g.dng, N, C3_MO_FF, 0)));
+        G4MK("p8c_up", 10, (k_c3_moe_p8c<T_Q5_1><<<dim3((C3_MO_FF + 63) / 64, NEXP), 128, 0, 0>>>(w.up, ws.expert_up_stride, C3_MO_UP_ROW, g.off, g.xp, g.upg, C3_MO_FF, N, 1)));
+        G4MK("p8c_down", 10, (k_c3_moe_p8c<T_Q8_0><<<dim3((N + 63) / 64, NEXP), 128, 0, 0>>>(w.down, ws.expert_dn_stride, w.down_row_bytes, g.off, g.upg, g.dng, N, C3_MO_FF, 0)));
         G4MK("sh_up_pg16", 20, (c3_pgemm16(T_Q8_0, w.sh_up, (size_t) N / 32 * 34, C3_MO_SH, N, d_x, ws.sh_up_out, T, 1, 0)));
         G4MK("sh_down_pg16", 20, (c3_pgemm16(T_Q8_0, w.sh_down, (size_t) C3_MO_SH / 32 * 34, N, C3_MO_SH, ws.sh_up_out, ws.sh_out, T, 0, 0)));
         G4MK("sum_ppos", 50, (k_c3_moe_sum_ppos<<<dim3((N + 255) / 256, (unsigned) T), 256, 0, 0>>>(ws.wt, g.dng, ws.sh_out, g.ppos, d_y2, T)));
