@@ -180,11 +180,160 @@ __global__ void __launch_bounds__(256) k_c3_pgemm16(const uint8_t* __restrict__ 
     }
 }
 
+// ---- t_6abfc5e4 prefill round 2: 32x32 tile prompt GEMM (256 threads, 2 rows x 2 tokens a thread): half the shared
+// loads per cell of k_c3_pgemm16 (8 vs 16 LDS.128 a cell-k-step), 4-value fill with a float4 shared store and one
+// quant-block header read a thread. Same per-cell accumulation order and dequant expressions as k_c3_pgemm16 ->
+// bitwise identical outputs (bench check).
+template <int TY>
+__device__ __forceinline__ void c3_w4_rm(const uint8_t* row, int b, int k0, float* out) {
+    if constexpr (TY == T_Q5_1) {
+        const uint8_t* p = row + (size_t) b * 24;
+        const __half2 hdm = *reinterpret_cast<const __half2*>(p);
+        const float d = __low2float(hdm), mm = __high2float(hdm);
+        uint32_t qh;
+        __builtin_memcpy(&qh, p + 4, 4);
+        const bool hi = (k0 >= 16);
+        const int j0 = hi ? (k0 - 16) : k0;
+        uint32_t wd;
+        __builtin_memcpy(&wd, p + 8 + j0, 4);
+        const uint32_t sh = qh >> k0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const unsigned byte = (unsigned) ((wd >> (8 * u)) & 0xFFu);
+            const int nib = hi ? (int) (byte >> 4) : (int) (byte & 0x0Fu);
+            const int qv = nib | (int) ((sh >> u) & 1u) << 4;
+            out[u] = d * (float) qv + mm;
+        }
+    } else if constexpr (TY == T_Q8_0) {
+        const uint8_t* p = row + (size_t) b * 34;
+        const float d = c3_h2f(*(const uint16_t*) p);
+        uint32_t wd;
+        __builtin_memcpy(&wd, p + 2 + k0, 4);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int8_t qb = (int8_t) ((wd >> (8 * u)) & 0xFFu);
+            out[u] = d * (float) qb;
+        }
+    } else if constexpr (TY == T_F32) {
+        const float* p = ((const float*) row) + (size_t) b * 32 + k0;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) out[u] = p[u];
+    } else {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) out[u] = c3_wval<TY>(row, b, k0 + u);
+    }
+}
+
+template <int TY>
+__device__ __forceinline__ void c3_w4_soa(const uint8_t* row, int nb, int b, int k0, float* out) {
+    if constexpr (TY == T_Q8_0) {
+        const int c = b >> 5, i = b & 31;
+        const int r_ = nb - 32 * c;
+        const int n = r_ < 32 ? r_ : 32;
+        const int base = 1088 * c;
+        const float d = __half2float(*reinterpret_cast<const __half*>(row + base + 2 * i));
+        uint32_t wd;
+        __builtin_memcpy(&wd, row + base + c3_pad16(2 * n) + 32 * i + k0, 4);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int8_t qb = (int8_t) ((wd >> (8 * u)) & 0xFFu);
+            out[u] = d * (float) qb;
+        }
+    } else {
+#pragma unroll
+        for (int u = 0; u < 4; ++u) out[u] = c3_wval_soa<TY>(row, nb, b, k0 + u);
+    }
+}
+
+template <int TY, int SOA>
+__global__ void __launch_bounds__(256) k_c3_pgemm32(const uint8_t* __restrict__ W, size_t row_stride, int n_out,
+                                                    int n_in, const float* __restrict__ x, float* __restrict__ y,
+                                                    int T, int relu2) {
+    __shared__ __align__(16) float xs[32][36];
+    __shared__ __align__(16) float ws[32][36];
+    const int r0 = (int) blockIdx.x * 32, t0 = (int) blockIdx.y * 32;
+    const int tid = (int) threadIdx.x;
+    const int tr = tid >> 4, tc = tid & 15;          // compute: rows {tr, tr+16}, tokens {tc, tc+16}
+    const int fr = tid >> 3, fk0 = (tid & 7) * 4;     // fill: 32 lanes x 4 contiguous kk
+    const int nb = n_in >> 5;
+    const uint8_t* wrow = (r0 + fr < n_out) ? W + (size_t) (r0 + fr) * row_stride : nullptr;
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        __syncthreads();
+        {
+            float wv[4];
+            if (wrow) {
+                if constexpr (SOA) c3_w4_soa<TY>(wrow, nb, b, fk0, wv);
+                else c3_w4_rm<TY>(wrow, b, fk0, wv);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) wv[u] = 0.0f;
+            }
+            *(float4*) (ws[fr] + fk0) = make_float4(wv[0], wv[1], wv[2], wv[3]);
+        }
+        {
+            const int gt = t0 + fr;
+            float xv[4];
+            if (gt < T) {
+                const float* xp_ = x + (size_t) gt * n_in + (size_t) b * 32 + fk0;
+                xv[0] = xp_[0]; xv[1] = xp_[1]; xv[2] = xp_[2]; xv[3] = xp_[3];
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) xv[u] = 0.0f;
+            }
+            *(float4*) (xs[fr] + fk0) = make_float4(xv[0], xv[1], xv[2], xv[3]);
+        }
+        __syncthreads();
+        const float* wA = ws[tr];
+        const float* wB = ws[tr + 16];
+        const float* xA = xs[tc];
+        const float* xB = xs[tc + 16];
+#pragma unroll
+        for (int kk = 0; kk < 32; kk += 4) {
+            const float4 wa = *(const float4*) (wA + kk);
+            const float4 wb = *(const float4*) (wB + kk);
+            const float4 xa = *(const float4*) (xA + kk);
+            const float4 xb = *(const float4*) (xB + kk);
+            a00 += wa.x * xa.x; a00 += wa.y * xa.y; a00 += wa.z * xa.z; a00 += wa.w * xa.w;
+            a01 += wa.x * xb.x; a01 += wa.y * xb.y; a01 += wa.z * xb.z; a01 += wa.w * xb.w;
+            a10 += wb.x * xa.x; a10 += wb.y * xa.y; a10 += wb.z * xa.z; a10 += wb.w * xa.w;
+            a11 += wb.x * xb.x; a11 += wb.y * xb.y; a11 += wb.z * xb.z; a11 += wb.w * xb.w;
+        }
+    }
+    const int rA = r0 + tr, rB = rA + 16, tA = t0 + tc, tB = tA + 16;
+    if (rA < n_out) {
+        if (tA < T) { float v = a00; if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; } y[(size_t) tA * n_out + rA] = v; }
+        if (tB < T) { float v = a01; if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; } y[(size_t) tB * n_out + rA] = v; }
+    }
+    if (rB < n_out) {
+        if (tA < T) { float v = a10; if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; } y[(size_t) tA * n_out + rB] = v; }
+        if (tB < T) { float v = a11; if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; } y[(size_t) tB * n_out + rB] = v; }
+    }
+}
+
 inline void c3_pgemm16(uint32_t ty, const uint8_t* W, size_t row_stride, int n_out, int n_in, const float* x,
                        float* y, int T, int relu2, void* st, int soa = 0) {
     if (n_in % 32 != 0) return;
-    const dim3 g((unsigned) ((n_out + 15) / 16), (unsigned) ((T + 15) / 16));
     cudaStream_t s = (cudaStream_t) st;
+    if (T >= 32) {
+        const dim3 g2((unsigned) ((n_out + 31) / 32), (unsigned) ((T + 31) / 32));
+#define C3_PG32(TYPE)                                                                                             \
+    case TYPE:                                                                                                    \
+        if (soa) k_c3_pgemm32<TYPE, 1><<<g2, 256, 0, s>>>(W, row_stride, n_out, n_in, x, y, T, relu2);           \
+        else k_c3_pgemm32<TYPE, 0><<<g2, 256, 0, s>>>(W, row_stride, n_out, n_in, x, y, T, relu2);               \
+        break;
+        switch (ty) {
+            C3_PG32(T_Q5_1)
+            C3_PG32(T_Q8_0)
+            C3_PG32(T_Q4_K)
+            C3_PG32(T_Q5_K)
+            C3_PG32(T_F32)
+            default: break;
+        }
+#undef C3_PG32
+        return;
+    }
+    const dim3 g((unsigned) ((n_out + 15) / 16), (unsigned) ((T + 15) / 16));
 #define C3_PG16(TYPE)                                                                                           \
     case TYPE:                                                                                                  \
         if (soa) k_c3_pgemm16<TYPE, 1><<<g, 256, 0, s>>>(W, row_stride, n_out, n_in, x, y, T, relu2);           \

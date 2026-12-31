@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
     const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
     Rng rng;
     bool pass = true;
-    const int TMAX = 32;
+    const int TMAX = 256;
     std::vector<float> hX((size_t) TMAX * 2688);
     for (auto& v : hX) v = rng.gauss();
     float *dX, *dY1, *dY2;
@@ -177,6 +177,39 @@ int main(int argc, char** argv) {
         std::printf("%-11s ty=%2u %5dx%-4d | fp64 T16 %.2e T32 %.2e | pgemm-vs-gemv %.2e | chk16 %016llx stable %d | T=16 pgemm %7.1f us gemv %7.1f us (x%.1f)\n",
                     sp.name, sp.ty, sp.n_out, sp.n_in, err16, err32, dvg, (unsigned long long) fnv(y1.data(), y1.size()), (int) stable,
                     tp, tg, tg / tp);
+        // pgemm16 (16x16) vs pgemm32 (32x32) at T=64 and T=256: bitwise equality + timing
+        float* dY3;
+        CK(cudaMalloc(&dY3, (size_t) 256 * sp.n_out * 4));
+        for (int T : {64, 256}) {
+            const dim3 g16((unsigned) ((sp.n_out + 15) / 16), (unsigned) ((T + 15) / 16));
+            const dim3 g32((unsigned) ((sp.n_out + 31) / 32), (unsigned) ((T + 31) / 32));
+#define L16(TYPE) k_c3_pgemm16<TYPE, 0><<<g16, 256, 0, 0>>>(dW, sp.row_stride, sp.n_out, sp.n_in, dX, dY1, T, 0)
+#define L32(TYPE) k_c3_pgemm32<TYPE, 0><<<g32, 256, 0, 0>>>(dW, sp.row_stride, sp.n_out, sp.n_in, dX, dY3, T, 0)
+            auto launch1 = [&]() { switch (sp.ty) { case T_Q5_1: L16(T_Q5_1); break; case T_Q8_0: L16(T_Q8_0); break; case T_Q4_K: L16(T_Q4_K); break; case T_Q5_K: L16(T_Q5_K); break; default: break; } };
+            auto launch2 = [&]() { switch (sp.ty) { case T_Q5_1: L32(T_Q5_1); break; case T_Q8_0: L32(T_Q8_0); break; case T_Q4_K: L32(T_Q4_K); break; case T_Q5_K: L32(T_Q5_K); break; default: break; } };
+            launch1(); launch2(); CK(cudaDeviceSynchronize());
+            std::vector<float> ya((size_t) T * sp.n_out), yb((size_t) T * sp.n_out);
+            CK(cudaMemcpy(ya.data(), dY1, ya.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(yb.data(), dY3, yb.size() * 4, cudaMemcpyDeviceToHost));
+            const bool same = fnv(ya.data(), ya.size()) == fnv(yb.data(), yb.size());
+            double mx = 0; for (size_t i = 0; i < ya.size(); ++i) mx = std::fmax(mx, std::fabs((double) ya[i] - yb[i]));
+            auto tlaunch = [&](auto& fn, int it) {
+                cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+                for (int q = 0; q < 2; ++q) fn();
+                CK(cudaDeviceSynchronize());
+                CK(cudaEventRecord(e0)); for (int q = 0; q < it; ++q) fn(); CK(cudaEventRecord(e1));
+                CK(cudaEventSynchronize(e1)); float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+                CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+                return ms * 1000.0 / it;
+            };
+            const int it2 = T >= 256 ? 4 : 8;
+            const double t1 = tlaunch(launch1, it2), t2 = tlaunch(launch2, it2);
+            std::printf("    T=%3d pgemm16 %8.1f us  pgemm32 %8.1f us  x%.2f  bitwise=%s maxdiff=%.3g\n", T, t1, t2, t1 / t2, same ? "yes" : "NO", mx);
+            if (!same && mx != 0.0) pass = false;
+        }
+        CK(cudaFree(dY3));
+#undef L16
+#undef L32
         CK(cudaFree(dW)); CK(cudaFree(dY1)); CK(cudaFree(dY2));
     }
     // F32 pgemm (router logits shape 128 x 2688)
