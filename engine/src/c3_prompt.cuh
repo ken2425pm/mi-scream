@@ -311,6 +311,191 @@ __global__ void __launch_bounds__(256) k_c3_pgemm32(const uint8_t* __restrict__ 
     }
 }
 
+// ---- t_5ba5cab2 r3f: pipelined 32x32 tile (double-buffered ws/xs, weights + x prefetched into registers, ONE
+// syncthreads a k-step). Same per-cell accumulation order and dequant expressions as k_c3_pgemm32 -> bitwise equal.
+template <int TY>
+__device__ __forceinline__ void c3_pg32_load(const uint8_t* row, int b, int k0, uint4& rw) {
+    if constexpr (TY == T_Q5_1) {
+        const uint8_t* p = row + (size_t) b * 24;
+        uint2 a;
+        __builtin_memcpy(&a, p, 8);
+        const int j0 = (k0 >= 16) ? (k0 - 16) : k0;
+        uint32_t wd;
+        __builtin_memcpy(&wd, p + 8 + j0, 4);
+        rw = make_uint4(a.x, a.y, wd, 0);
+    } else if constexpr (TY == T_Q8_0) {
+        const uint8_t* p = row + (size_t) b * 34;
+        uint32_t d = 0;
+        __builtin_memcpy(&d, p, 2);
+        uint32_t wd;
+        __builtin_memcpy(&wd, p + 2 + k0, 4);
+        rw = make_uint4(d, wd, 0, 0);
+    } else {   // F32
+        const float* p = ((const float*) row) + (size_t) b * 32 + k0;
+        const float4 f = *(const float4*) p;
+        __builtin_memcpy(&rw.x, &f.x, 4);
+        __builtin_memcpy(&rw.y, &f.y, 4);
+        __builtin_memcpy(&rw.z, &f.z, 4);
+        __builtin_memcpy(&rw.w, &f.w, 4);
+    }
+}
+
+template <int TY, int SOA>
+__device__ __forceinline__ void c3_pg32_load_soa(const uint8_t* row, int nb, int b, int k0, uint4& rw) {
+    const int c = b >> 5, i = b & 31;
+    const int r_ = nb - 32 * c;
+    const int n = r_ < 32 ? r_ : 32;
+    const int base = 1088 * c;
+    uint32_t d = 0;
+    __builtin_memcpy(&d, row + base + 2 * i, 2);
+    uint32_t wd;
+    __builtin_memcpy(&wd, row + base + c3_pad16(2 * n) + 32 * i + k0, 4);
+    rw = make_uint4(d, wd, 0, 0);
+}
+
+template <int TY>
+__device__ __forceinline__ void c3_pg32_deq_raw(const uint4& rw, int k0, float* out) {
+    if constexpr (TY == T_Q5_1) {
+        const float d = __half2float(__ushort_as_half((unsigned short) (rw.x & 0xFFFFu)));
+        const float mm = __half2float(__ushort_as_half((unsigned short) (rw.x >> 16)));
+        const uint32_t sh = rw.y >> k0;
+        const bool hi = (k0 >= 16);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const unsigned byte = (unsigned) ((rw.z >> (8 * u)) & 0xFFu);
+            const int nib = hi ? (int) (byte >> 4) : (int) (byte & 0x0Fu);
+            const int qv = nib | (int) ((sh >> u) & 1u) << 4;
+            out[u] = d * (float) qv + mm;
+        }
+    } else if constexpr (TY == T_Q8_0) {
+        const float d = __half2float(__ushort_as_half((unsigned short) (rw.x & 0xFFFFu)));
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int8_t qb = (int8_t) ((rw.y >> (8 * u)) & 0xFFu);
+            out[u] = d * (float) qb;
+        }
+    } else {
+        float f[4];
+        __builtin_memcpy(&f[0], &rw.x, 4); __builtin_memcpy(&f[1], &rw.y, 4);
+        __builtin_memcpy(&f[2], &rw.z, 4); __builtin_memcpy(&f[3], &rw.w, 4);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) out[u] = f[u];
+    }
+}
+
+template <int TY, int SOA>
+__global__ void __launch_bounds__(256) k_c3_pgemm32b(const uint8_t* __restrict__ W, size_t row_stride, int n_out,
+                                                     int n_in, const float* __restrict__ x, float* __restrict__ y,
+                                                     int T, int relu2) {
+    __shared__ __align__(16) float xs[2][32][36];
+    __shared__ __align__(16) float ws[2][32][36];
+    constexpr bool FAST = (TY == T_Q5_1 || TY == T_Q8_0 || TY == T_F32) && (!SOA || TY == T_Q8_0);
+    const int r0 = (int) blockIdx.x * 32, t0 = (int) blockIdx.y * 32;
+    const int tid = (int) threadIdx.x;
+    const int tr = tid >> 4, tc = tid & 15;
+    const int fr = tid >> 3, fk0 = (tid & 7) * 4;
+    const int nb = n_in >> 5;
+    const uint8_t* wrow = (r0 + fr < n_out) ? W + (size_t) (r0 + fr) * row_stride : nullptr;
+    float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    {
+        uint4 rw = make_uint4(0, 0, 0, 0);
+        if constexpr (FAST) {
+            if (wrow) {
+                if constexpr (SOA) c3_pg32_load_soa<TY, SOA>(wrow, nb, 0, fk0, rw);
+                else c3_pg32_load<TY>(wrow, 0, fk0, rw);
+            }
+        }
+        float wv[4];
+        if constexpr (FAST) {
+            if (wrow) c3_pg32_deq_raw<TY>(rw, fk0, wv);
+            else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) wv[u] = 0.0f;
+            }
+        } else {
+            if (wrow) {
+                if constexpr (SOA) c3_w4_soa<TY>(wrow, nb, 0, fk0, wv);
+                else c3_w4_rm<TY>(wrow, 0, fk0, wv);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) wv[u] = 0.0f;
+            }
+        }
+        *(float4*) (ws[0][fr] + fk0) = make_float4(wv[0], wv[1], wv[2], wv[3]);
+        float xv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (t0 + fr < T) {
+            const float* xp_ = x + (size_t) (t0 + fr) * n_in + fk0;
+            xv[0] = xp_[0]; xv[1] = xp_[1]; xv[2] = xp_[2]; xv[3] = xp_[3];
+        }
+        *(float4*) (xs[0][fr] + fk0) = make_float4(xv[0], xv[1], xv[2], xv[3]);
+    }
+    __syncthreads();
+    for (int b = 0; b < nb; ++b) {
+        const int cur = b & 1, nxtb = 1 - cur;
+        uint4 rwn = make_uint4(0, 0, 0, 0);
+        float xvn[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (b + 1 < nb) {
+            if constexpr (FAST) {
+                if (wrow) {
+                    if constexpr (SOA) c3_pg32_load_soa<TY, SOA>(wrow, nb, b + 1, fk0, rwn);
+                    else c3_pg32_load<TY>(wrow, b + 1, fk0, rwn);
+                }
+            }
+            if (t0 + fr < T) {
+                const float* xp_ = x + (size_t) (t0 + fr) * n_in + (size_t) (b + 1) * 32 + fk0;
+                xvn[0] = xp_[0]; xvn[1] = xp_[1]; xvn[2] = xp_[2]; xvn[3] = xp_[3];
+            }
+        }
+        {
+            const float* wA = ws[cur][tr];
+            const float* wB = ws[cur][tr + 16];
+            const float* xA = xs[cur][tc];
+            const float* xB = xs[cur][tc + 16];
+#pragma unroll
+            for (int kk = 0; kk < 32; kk += 4) {
+                const float4 wa = *(const float4*) (wA + kk);
+                const float4 wb = *(const float4*) (wB + kk);
+                const float4 xa = *(const float4*) (xA + kk);
+                const float4 xb = *(const float4*) (xB + kk);
+                a00 += wa.x * xa.x; a00 += wa.y * xa.y; a00 += wa.z * xa.z; a00 += wa.w * xa.w;
+                a01 += wa.x * xb.x; a01 += wa.y * xb.y; a01 += wa.z * xb.z; a01 += wa.w * xb.w;
+                a10 += wb.x * xa.x; a10 += wb.y * xa.y; a10 += wb.z * xa.z; a10 += wb.w * xa.w;
+                a11 += wb.x * xb.x; a11 += wb.y * xb.y; a11 += wb.z * xb.z; a11 += wb.w * xb.w;
+            }
+        }
+        if (b + 1 < nb) {
+            float wv[4];
+            if constexpr (FAST) {
+                if (wrow) c3_pg32_deq_raw<TY>(rwn, fk0, wv);
+                else {
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) wv[u] = 0.0f;
+                }
+            } else {
+                if (wrow) {
+                    if constexpr (SOA) c3_w4_soa<TY>(wrow, nb, b + 1, fk0, wv);
+                    else c3_w4_rm<TY>(wrow, b + 1, fk0, wv);
+                } else {
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) wv[u] = 0.0f;
+                }
+            }
+            *(float4*) (ws[nxtb][fr] + fk0) = make_float4(wv[0], wv[1], wv[2], wv[3]);
+            *(float4*) (xs[nxtb][fr] + fk0) = make_float4(xvn[0], xvn[1], xvn[2], xvn[3]);
+        }
+        __syncthreads();
+    }
+    const int rA = r0 + tr, rB = rA + 16, tA = t0 + tc, tB = tA + 16;
+    if (rA < n_out) {
+        if (tA < T) { float v = a00; if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; } y[(size_t) tA * n_out + rA] = v; }
+        if (tB < T) { float v = a01; if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; } y[(size_t) tB * n_out + rA] = v; }
+    }
+    if (rB < n_out) {
+        if (tA < T) { float v = a10; if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; } y[(size_t) tA * n_out + rB] = v; }
+        if (tB < T) { float v = a11; if (relu2) { const float t = v > 0.0f ? v : 0.0f; v = t * t; } y[(size_t) tB * n_out + rB] = v; }
+    }
+}
+
 inline void c3_pgemm16(uint32_t ty, const uint8_t* W, size_t row_stride, int n_out, int n_in, const float* x,
                        float* y, int T, int relu2, void* st, int soa = 0) {
     if (n_in % 32 != 0) return;

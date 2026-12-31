@@ -348,7 +348,8 @@ inline void c3_mamba(const float* U, const float* convw, const float* convb, con
     } else {
         k_c3_mamba_conv<<<(C3_MB_CONVCH + 255) / 256, 256, 0, s>>>(U, convw, convb, CS, xbc, T, CSn);
     }
-    k_c3_mamba_scan<<<C3_MB_HEADS, 256, 0, s>>>(U, xbc, A, D, dtb, S, ypre, T, Sn);
+    if (T >= 32) k_c3_mamba_scan_p<<<C3_MB_HEADS, 256, 0, s>>>(U, xbc, A, D, dtb, S, ypre, T, Sn);
+    else k_c3_mamba_scan<<<C3_MB_HEADS, 256, 0, s>>>(U, xbc, A, D, dtb, S, ypre, T, Sn);
     k_c3_mamba_norm<<<dim3((unsigned) T, C3_MB_GROUPS), 256, 0, s>>>(U, ypre, normw, out, T, eps);
 }
 

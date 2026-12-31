@@ -206,6 +206,23 @@ int main(int argc, char** argv) {
             const double t1 = tlaunch(launch1, it2), t2 = tlaunch(launch2, it2);
             std::printf("    T=%3d pgemm16 %8.1f us  pgemm32 %8.1f us  x%.2f  bitwise=%s maxdiff=%.3g\n", T, t1, t2, t1 / t2, same ? "yes" : "NO", mx);
             if (!same && mx != 0.0) pass = false;
+            {
+                const dim3 g2b((unsigned) ((sp.n_out + 31) / 32), (unsigned) ((T + 31) / 32));
+#define L32B(TYPE) k_c3_pgemm32b<TYPE, 0><<<g2b, 256, 0, 0>>>(dW, sp.row_stride, sp.n_out, sp.n_in, dX, dY1, T, 0)
+                auto launch2b = [&]() { switch (sp.ty) { case T_Q5_1: L32B(T_Q5_1); break; case T_Q8_0: L32B(T_Q8_0); break; case T_Q4_K: L32B(T_Q4_K); break; case T_Q5_K: L32B(T_Q5_K); break; default: break; } };
+                launch2(); launch2b(); CK(cudaDeviceSynchronize());
+                std::vector<float> y2o((size_t) T * sp.n_out), y2b((size_t) T * sp.n_out);
+                CK(cudaMemcpy(y2b.data(), dY1, y2b.size() * 4, cudaMemcpyDeviceToHost));
+                // dY3 still holds pgemm32 output? launch2b wrote dY1 only; launch2 wrote dY3
+                CK(cudaMemcpy(y2o.data(), dY3, y2o.size() * 4, cudaMemcpyDeviceToHost));
+                const bool same2b = fnv(y2o.data(), y2o.size()) == fnv(y2b.data(), y2b.size());
+                double mx2b = 0;
+                for (size_t i = 0; i < y2o.size(); ++i) mx2b = std::fmax(mx2b, std::fabs((double) y2o[i] - y2b[i]));
+                const double t2b = tlaunch(launch2b, it2);
+                std::printf("    T=%3d pgemm32b %8.1f us (x%.2f vs pgemm32) bitwise_p32=%s maxdiff=%.3g\n", T, t2b, t2 / t2b, same2b ? "yes" : "NO", mx2b);
+                if (!same2b && mx2b > 0) pass = false;
+#undef L32B
+            }
         }
         CK(cudaFree(dY3));
 #undef L16
