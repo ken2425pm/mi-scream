@@ -33,6 +33,7 @@ public:
     void logits(const float* xrow, std::vector<float>& out);
     // DFlash2 drafter (t_04818eee; loaded when FNX_C3_DFLASH2 names the drafter gguf):
     bool d2_ready() const;
+    void d2_ingest_on(bool on);   // enable/disable tap capture + drafter chunk ingest (prompt path) per request
     // greedy candidate walk for the anchor token at position pos (anchor = the next token to process at pos)
     void d2_draft(int anchor, int pos, int max_drafts, std::vector<int>& drafts);
     // vocab logits for T host rows (out [T][vocab])

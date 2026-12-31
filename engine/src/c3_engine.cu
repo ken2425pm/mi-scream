@@ -5,6 +5,7 @@
 // Two cards, one process: device 0 and device 1. Per block l of the 52 (kind from C3_KIND: S Mamba-2, A attention,
 // E MoE): x -> rmsnorm(attn_norm) -> card 0 and card 1 sublayer partials -> host y = x + p0 + p1. Decode window T <= 16.
 // KV-head-per-card attention (C3-6): each card holds the whole cache of its own KV head. All weights resident.
+#include <filesystem>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -171,6 +172,7 @@ struct C3Engine::Impl {
     bool dev_resid = true;    // stage 4: T=1 decode keeps x on the device and sums the cards via pinned staging + events
     // DFlash2 drafter (t_04818eee): loaded when FNX_C3_DFLASH2=<drafter gguf>; taps at blocks d2_taps[]
     bool d2_on = false;
+    bool d2_ingest = true;   // taps/ingest active in forward (set per request by the serve client)
     c3d::D2Card d2[NCD];
     c3d::D2Conf d2conf;
     int d2_taps[c3d::D2TAPS] = {21, 28, 35, 44, 50};
@@ -540,7 +542,44 @@ void C3Engine::load(const std::string& path, int max_ctx) {
     // DFlash2 drafter (t_04818eee): FNX_C3_DFLASH2=<drafter gguf>. Loaded on both cards (the drafter weights are
     // replicated; the draft head is each card's output.weight vocabulary half). Taps at blocks 21/28/35/44/50.
     std::fill(im.d2_tap_of, im.d2_tap_of + NL, -1);
-    if (const char* d2p = std::getenv("FNX_C3_DFLASH2"); d2p && d2p[0]) {
+    // Drafter path: FNX_C3_DFLASH2=<path> override; unset -> auto-discover a "*DFlash2*.gguf" sibling of the model
+    // file (prefer <model prefix>-DFlash2-Q8_0.gguf where the prefix is the model base name before "-Q...");
+    // "0" / "none" / "off" disables.
+    std::string d2path;
+    bool d2_auto = true;
+    if (const char* e_ = std::getenv("FNX_C3_DFLASH2")) {
+        const std::string v_(e_);
+        if (v_ == "0" || v_ == "none" || v_ == "off") d2_auto = false;
+        else if (!v_.empty()) { d2_auto = false; d2path = v_; }
+    }
+    if (d2path.empty() && d2_auto) {
+        namespace fs = std::filesystem;
+        const size_t sl = path.find_last_of('/');
+        const std::string dir = sl == std::string::npos ? "." : path.substr(0, sl);
+        std::string base = sl == std::string::npos ? path : path.substr(sl + 1);
+        if (base.size() > 5 && base.compare(base.size() - 5, 5, ".gguf") == 0) base.resize(base.size() - 5);
+        std::string pref = base;
+        size_t q = base.rfind("-Q");
+        if (q == std::string::npos) q = base.rfind("-IQ");
+        if (q != std::string::npos && q > 0) pref = base.substr(0, q);
+        std::error_code ec;
+        const std::string exact = dir + "/" + pref + "-DFlash2-Q8_0.gguf";
+        if (fs::exists(exact, ec)) d2path = exact;
+        else {
+            for (const auto& it : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+                const std::string fn = it.path().filename().string();
+                if (fn.size() > 5 && fn.compare(fn.size() - 5, 5, ".gguf") == 0 &&
+                    fn.find("DFlash2") != std::string::npos && fn.compare(0, pref.size(), pref) == 0) {
+                    d2path = it.path().string();
+                    break;
+                }
+            }
+        }
+    }
+    if (!d2path.empty()) std::fprintf(stderr, "c3: drafter %s (%s)\n", d2path.c_str(), d2_auto ? "auto" : "env");
+    else std::fprintf(stderr, "c3: drafter none — DFlash2 speculative decode disabled\n");
+    if (!d2path.empty()) {
+        const char* d2p = d2path.c_str();
         im.d2g.reset(new Gguf(d2p));
         Gguf& dg = *im.d2g;
         const c3d::D2Meta meta = c3d::d2c_check_meta(dg);
@@ -750,10 +789,10 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 const Impl::L& L = cd.l[l];
                 cudaSetDevice(cd.dev);
                 cudaStream_t s = cd.st;
-                if (im.d2_on && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
+                if (im.d2_on && im.d2_ingest && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
                 c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
                 block(cd, L, kind, s, c, l);
-                if (im.d2_on && l == im.d2_taps[c3d::D2TAPS - 1]) d2_ingest_chunk(c, pos0, s);
+                if (im.d2_on && im.d2_ingest && l == im.d2_taps[c3d::D2TAPS - 1]) d2_ingest_chunk(c, pos0, s);
                 if (l > 0) cudaStreamWaitEvent(s, im.evRead[1 - c], 0);   // the other card finished reading hy[c] (layer l-1)
                 cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
                 cudaEventRecord(im.evB[c], s);
@@ -798,10 +837,10 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 cudaStream_t s = cd.st;
                 cudaError_t e = cudaMemcpyAsync(cd.x, xh, nbytes, cudaMemcpyHostToDevice, s);
                 if (e != cudaSuccess) throw std::runtime_error(dev_err("x upload", e));
-                if (im.d2_on && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
+                if (im.d2_on && im.d2_ingest && im.d2_tap_of[l] >= 0) d2_capture(c, im.d2_tap_of[l], s);
                 c3_rmsnorm(cd.x, L.norm, cd.xn, T, im.eps, s);
                 block(cd, L, kind, s, c, l);
-                if (im.d2_on && l == im.d2_taps[c3d::D2TAPS - 1]) d2_ingest_chunk(c, pos0, s);
+                if (im.d2_on && im.d2_ingest && l == im.d2_taps[c3d::D2TAPS - 1]) d2_ingest_chunk(c, pos0, s);
                 e = cudaMemcpyAsync(im.hy[c], cd.y, nbytes, cudaMemcpyDeviceToHost, s);
                 if (e != cudaSuccess) throw std::runtime_error(dev_err("y download", e));
             }
@@ -851,6 +890,8 @@ void C3Engine::logits(const float* xrow, std::vector<float>& out) {
 
 
 bool C3Engine::d2_ready() const { return p_->d2_on; }
+
+void C3Engine::d2_ingest_on(bool on) { p_->d2_ingest = on; }
 
 void C3Engine::tok_snap_en(bool on) { p_->tok_snap = on; }
 

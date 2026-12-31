@@ -160,6 +160,13 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const int n = (int) ids.size();
+                // speculative decode (DFlash2): ON by default for greedy requests when the drafter is loaded
+                // (FNX_C3_SPEC=0 disables; FNX_C3_DFLASH2=0/none/off skips the drafter). Taps/ingest in forward are
+                // only enabled on requests that will actually draft (temp > 0 stays on the plain path with none).
+                const char* spece_ = std::getenv("FNX_C3_SPEC");
+                const bool spec_want = !(spece_ && spece_[0] == '0');
+                const bool spec_on = spec_want && eng.d2_ready() && temp <= 0.0;
+                eng.d2_ingest_on(spec_on);
                 eng.reset();
                 std::vector<float> xh_v;
                 if (!xh_pin) xh_v.assign((size_t) fnx::C3Engine::PROMPT_CHUNK * fnx::N, 0.0f);
@@ -187,9 +194,8 @@ int main(int argc, char** argv) {
                 }
                 int generated = 0;
                 std::string finish = "length";
-                const char* spece = std::getenv("FNX_C3_SPEC");
-                const bool spec_on = spece && spece[0] == '1' && eng.d2_ready() && temp <= 0.0;
                 long sp_rounds = 0, sp_drafted = 0, sp_accepted = 0, sp_singles = 0;
+                bool sp_fallback = false;
                 if (spec_on) {
                     // DFlash2 drafter verify loop (greedy): state processed through pos-1 tokens; lg = logits at pos-1
                     // (predicts the token at pos). The anchor token at pos is picked from lg, drafted forward with the
@@ -199,6 +205,7 @@ int main(int argc, char** argv) {
                     int pos = n;
                     std::vector<float> lgm;
                     bool done = false;
+                    bool use_spec = true;
                     int draft_k = 7;
                     if (const char* dk = std::getenv("FNX_C3_DRAFT_K"); dk && dk[0]) draft_k = std::atoi(dk);
                     if (draft_k < 1) draft_k = 1;
@@ -207,9 +214,9 @@ int main(int argc, char** argv) {
                         int tok = argmax_row(lg.data());
                         if (tok == eos) { finish = "stop"; break; }
                         std::vector<int> drafts;
-                        eng.d2_draft(tok, pos, draft_k, drafts);
+                        if (use_spec) eng.d2_draft(tok, pos, draft_k, drafts);
                         int m = 0;
-                        if (!drafts.empty()) {
+                        if (use_spec && !drafts.empty()) {
                             const int k = (int) drafts.size();
                             ++sp_rounds;
                             sp_drafted += k;
@@ -232,6 +239,14 @@ int main(int argc, char** argv) {
                                 eng.snap_restore_token(m);
                             }
                             sp_accepted += m;
+                            if (use_spec) {
+                                const bool severe = sp_rounds >= 3 && sp_accepted == 0 && sp_drafted >= 21;
+                                const bool low = sp_rounds >= 4 && sp_accepted * 10 < sp_drafted * 4;   // < 40 % acceptance
+                                if (severe || low) {
+                                    use_spec = false;   // plain greedy for the rest of this request
+                                    sp_fallback = true;
+                                }
+                            }
                             lg.assign(lgm.begin() + (size_t) m * (size_t) V, lgm.begin() + (size_t) (m + 1) * (size_t) V);
                             std::printf("T %d\n", tok);
                             std::fflush(stdout);
@@ -247,8 +262,8 @@ int main(int argc, char** argv) {
                             pos += m + 1;
                             continue;
                         }
-                        // no drafts this round: one normal step
-                        ++sp_singles;
+                        // plain greedy step (drafter returned nothing, or fallback after low acceptance)
+                        if (use_spec) ++sp_singles;
                         std::printf("T %d\n", tok);
                         std::fflush(stdout);
                         ++generated;
@@ -276,8 +291,8 @@ int main(int argc, char** argv) {
                 if (spec_on) {
                     const double pct = sp_drafted > 0 ? 100.0 * (double) sp_accepted / (double) sp_drafted : 0.0;
                     const double tpr = sp_rounds > 0 ? (double) (sp_rounds + sp_accepted + sp_rounds) / (double) sp_rounds : 0.0;
-                    std::fprintf(stderr, "c3 spec: rounds %ld, drafted %ld, accepted %ld (%.1f %%), singles %ld, %.2f tokens per round\n",
-                                 sp_rounds, sp_drafted, sp_accepted, pct, sp_singles, tpr);
+                    std::fprintf(stderr, "c3 spec: rounds %ld, drafted %ld, accepted %ld (%.1f %%), singles %ld, %.2f tokens per round%s\n",
+                                 sp_rounds, sp_drafted, sp_accepted, pct, sp_singles, tpr, sp_fallback ? ", fallback" : "");
                 }
                 std::printf("DONE %d %d %.1f %.1f %s 0 0 0\n", generated, n, prompt_ms, decode_ms, finish.c_str());
                 std::fflush(stdout);
