@@ -219,6 +219,14 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
     const int rg = tid % NRG, tg = tid / NRG;
     const int n0 = n00 + rg * RL, t0 = t00 + tg * TL;
     const int dl = tid & (NB - 1), dj = tid / NB, drow = n00 + dl;   // the row a lane decodes, and which of its two runs (NT = 256)
+    // bank swizzles: logical (row, col) -> row * KU + (col ^ ((row / RL) & 7)) and logical (token, col) -> token * KU + (col ^ ((token / TL) & 7)).
+    // A row is KU = 8 uint4 = 128 B = all 32 banks, so an unswizzled tile puts every lane's load of a column in the same bank group; the lane's key is
+    // ((rg * RL) / RL) & 7 = rg & 7 for weights and ((tg * TL) / TL) & 7 = tg & 7 for tokens, so it is constant for the whole kernel.
+    const int skr = rg & 7, skt = tg & 7;
+    const auto sx_at = [&](int i) {
+        const int tok = i / KU;
+        return tok * KU + ((i - tok * KU) ^ ((tok / TL) & 7));
+    };
     const uint4* const X = a.X;
     const int ldx_u = a.ldx_u;
     const std::size_t row_bytes = a.row_bytes;
@@ -301,7 +309,10 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
                     uint4 o[4];
                     jobv_finish<TY, NT>(tab, t, rw, o);
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) sw[dl * KU + 4 * j + q] = o[q];
+                    for (int q = 0; q < 4; ++q) {
+                        const int col = 4 * j + q;
+                        sw[dl * KU + (col ^ ((dl / RL) & 7))] = o[q];
+                    }
                 }
             } else if (dj < KU / 4) {   // jobv5: 64 rows, a step's two runs on a row's first two of four lanes
                 uint32_t rw[RunWords<TY>::n];
@@ -309,13 +320,16 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
                 uint4 o[4];
                 jobv_finish<TY, NT>(tab, t, rw, o);
 #pragma unroll
-                for (int q = 0; q < 4; ++q) sw[dl * KU + 4 * dj + q] = o[q];
+                for (int q = 0; q < 4; ++q) {
+                    const int col = 4 * dj + q;
+                    sw[dl * KU + (col ^ ((dl / RL) & 7))] = o[q];
+                }
             }
         }
         if constexpr (PF) {
 #pragma unroll
             for (int q = 0; q < XL; ++q)
-                if (xi[q] >= 0) sx[tid + q * NT] = vx[q];
+                if (xi[q] >= 0) sx[sx_at(tid + q * NT)] = vx[q];
             if (u0 + KU < nu) x_load(u0 + KU);   // in flight across the products
         } else {
             uint4 v[XL];
@@ -324,18 +338,19 @@ __device__ __forceinline__ void jobv_tile(const JobArgs& a, uint4* const sm, con
                 if (xi[q] >= 0) v[q] = __ldg(X + std::size_t(xi[q]) * ldx_u + u0 + (tid & (KU - 1)));
 #pragma unroll
             for (int q = 0; q < XL; ++q)
-                if (xi[q] >= 0) sx[tid + q * NT] = v[q];
+                if (xi[q] >= 0) sx[sx_at(tid + q * NT)] = v[q];
         }
         __syncthreads();
         if (act) {
-            const int wb = rg * RL * KU, xb = tg * TL * KU;
+            const int wb = rg * RL * KU;
             int cc = ((rg * RL) >> 3) & (KU - 1);   // k_gemm4_job's rotation: the row group of 8's index
             for (int c = 0; c < KU; ++c) {
                 uint4 wr[RL], xr[TL];
+                const int wq = cc ^ skr, xq = cc ^ skt;
 #pragma unroll
-                for (int r = 0; r < RL; ++r) wr[r] = sw[wb + r * KU + cc];
+                for (int r = 0; r < RL; ++r) wr[r] = sw[wb + r * KU + wq];
 #pragma unroll
-                for (int i = 0; i < TL; ++i) xr[i] = sx[xb + i * KU + cc];
+                for (int i = 0; i < TL; ++i) xr[i] = sx[tg * TL * KU + i * KU + xq];
                 cc = (cc + 1) & (KU - 1);
 #define P100_MACV(F) \
                 _Pragma("unroll") \
