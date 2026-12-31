@@ -46,7 +46,7 @@
 
 ## What is not done
 
-- **No MTP / draft** (the file has none) — serve is plain decode (`--mtp`, `--draft-vocab`, `--spec`, `--lookup`,
+- **No MTP / draft inside the GGUF** (the file has none); the companion DFlash2 drafter GGUF is auto-discovered beside the model and speculative decode is ON by default for greedy requests (`FNX_C3_SPEC=0` opts out; `FNX_C3_DFLASH2=0|none|off` skips the drafter; taps/ingest only on requests that draft, temp > 0 stays plain). `--mtp`, `--draft-vocab`, `--spec`, `--lookup`,
   `--conversation-cache-mib`, `--batch` are accepted and ignored). **No vision.**
 - **Prompt path**: dense projections, router logits and the shared expert are prompt GEMMs; the MoE routed experts
   use a warp-per-row grouped GEMM (device routing tables: histogram -> offsets -> pairs) which is the default for
@@ -73,8 +73,7 @@
   grouped T=64 6,510 -> 6,139 us) and the device-resident T=1 decode step (pinned staging + cross-device events +
   k_c3_add3; removes the per-layer host sync/upload/add: greedy 67.7 -> 75.4 tok/s, temp 0.8 56.1 -> 62.7, G7
   50.53 -> 61.88, 16k prose prompt 244.7 tok/s, prefill_long 16K 244.5 / 32K 230.2, filler 245.9/267.8/265.2).
-  DFlash2 MTP drafter (t_04818eee, scratch build build-gfx900-c3-d2, FNX_C3_DFLASH2=<drafter gguf> +
-  FNX_C3_SPEC=1, greedy only): Cascade drafter unit (N 2688, 32Q/2KV-128, FF 7168, taps = layer residual at
+  DFlash2 MTP drafter (t_04818eee; **default ON for greedy since 1cfb4ae / binary `066c03d5…`**, drafter auto-discovered, FNX_C3_SPEC=0 opts out; 79.2 vs 74.1 tok/s ocean greedy 85.7 % acceptance, adaptive fallback to plain on low acceptance; receipt `ref/card_spec_default_receipt.md`): Cascade drafter unit (N 2688, 32Q/2KV-128, FF 7168, taps = layer residual at
   21/28/35/44/50), block + selector walk, verify with per-token Mamba snapshots and decode-identical verify
   kernels: token-identical to plain decode on 300-token/4k needle/diag/ocean and GSM8K 40 (md5 4210d5d3
   unchanged); acceptance 85.7 % on the ocean prompt (llama.cpp oracle 90.1 %), 100 % on the 300-token round,
