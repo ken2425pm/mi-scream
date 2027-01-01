@@ -7,7 +7,7 @@
 | **Build** | `bash build.sh` (default, `FNX_Q35=0`) → `build-gfx900/mi-scream` |
 | **Geometry** | `N=2560, HC=4, LR=320, NL=48, NEXP=512, TOPK=10, FF=640` |
 | **`k_hc` shape** | `H_RG 2 / H_TPRU 16` — **672 threads**, 84 VGPRs, ~116 B a lane spilled |
-| **Status** | supported; **kernel-verified only** — no end-to-end run on PER720 yet (see the blocker below) |
+| **Status** | supported; loads and decodes end to end on PER720 with its MTP draft runtime (see below) |
 | **Also see** | [NOTES.md](NOTES.md) (shared traps and gates), [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
 Rule as in `NOTES.md`: no dates, no measured numbers — only the checksums that are gates.
@@ -28,8 +28,8 @@ the largest single consumer of shared memory in this shape.
 
 ## Gates for this model
 
-The kernel can be gated without a model: build `hc_bench` with `FNX_Q35=0` and run it. This is the only gate this
-model has passed so far, and it is what proves the shape launches at all.
+The kernel can be gated without a model: build `hc_bench` with `FNX_Q35=0` and run it. It needs no weights and
+no draft runtime, and it is what proves the shape launches at all; the model-level gate is the load smoke below.
 
 ```sh
 # build the harness for the LR=320 geometry, then:
@@ -42,9 +42,10 @@ Recorded references from the shipped kernel — re-record deliberately when the 
 - `T=3`: **`mixed f441c04e93e2279c`**, `R 307ecaf7c26cebf4`, `inject 914ab9366fe87313`, `part 8c15f85037dd275d`
 - `T=3` scratch: `e838e88966434204` (`ssp dad9937d8991b3f2`, `loq ba5dd6b78e4a7083`, `lod a11671953e858723`)
 
-No token-stream hashes exist for this model: it has never been run end to end here.
+No 500+500 token-stream hashes are recorded for this model: the end-to-end gate so far is the load smoke below,
+not a scored stream.
 
-## The blocker: it will not load without its MTP draft layer
+## The MTP draft layer: it is on the box, and the load passes
 
 The engine requires both flags and exits with a message rather than degrading:
 
@@ -53,13 +54,30 @@ sfnx: sfnx runs as --serve
 sfnx: --native and --mtp are required
 ```
 
-`--mtp` points at a draft runtime directory (`dense.bin`, `dense.txt`, `experts.bin`). PER720 has such a pack for
-Qwen4 and **none for Flash-Next**, so a Flash-Next *model* load cannot be tested on this box. A build is still
-worth doing — it proves the geometry compiles and links — and `hc_bench` proves the kernel launches, but neither is
-an end-to-end token.
+`--mtp` points at a draft runtime directory (`dense.bin`, `dense.txt`, `experts.bin`). Qwen4's draft layer is inside
+its own GGUF and takes `--mtp nextn`; this model reads a directory instead, and Strata's pack at
+`/home/ken/strata/mtp/rt` **is** the Flash-Next drafter: its `fc_embedding.weight` is 2560 × 2560, which is this
+model's `embedding_length` (Qwen4-35B's is 2048).
+`MtpFiles` in `engine/src/model.cpp` reads it as it stands — the names from `dense.txt`, the Q2_0 `experts.bin`
+(512 × 1,382,400 B; `q2_0` is the default, `FNX_MTP_EXPERTS=q2_0`) and the draft vocabulary from
+`<mtp-dir>/draft_vocab.bin` (106,299 ids), so `--draft-vocab` is not needed.
 
-If a Flash-Next pack appears, the smoke test is: `--serve --native <gguf> --mtp <pack> --max-context 4096
---batch 1`, one `GEN` line on stdin, and check for `DONE` rather than an exit.
+**The load needs `FNX_EXPERT_RAM_GIB=58.0`**, with `FNX_EXPERT_DYN_GIB=20.16`, `FNX_ARENA=1`, `FNX_KV8=1`,
+`FNX_MTP_NORM_STREAMS=1` and a route profile (`FNX_EXPERT_PROFILE=<tree>/engine/data/expert-routes.bin`). At the
+production `51.571` the engine stops once the draft layer is in VRAM, and names the fix:
+
+```
+ERR FNX_EXPERT_DYN_GIB: VRAM short by <n> MiB on a card (<slots> slots): raise FNX_EXPERT_RAM_GIB by about 4 GiB
+```
+
+At 58.0 it loads to `READY`: `draft layer experts q2_0` is printed, the arena and VRAM are left with headroom,
+and the engine reports `loaded` and a free K/V pool. The gate is the `ERR` line at 51.571 against `READY` at
+58.0; the figures of the run are in the commit that added this paragraph, not in this note.
+
+**The smoke gate**: `--serve --native <gguf> --mtp /home/ken/strata/mtp/rt --max-context 4096 --batch 1`, one
+`GEN` line on stdin (no `--draft-vocab`), then a `DONE` line and readable `T` ids. On PER720 that gate passes:
+the load reaches `READY`, `sfnx: loaded …` and one `GEN 32 temperature=0` request return `DONE` with coherent
+text. What is still missing is throughput and accuracy cells for this shape, not a load.
 
 ## Traps specific to this shape
 
