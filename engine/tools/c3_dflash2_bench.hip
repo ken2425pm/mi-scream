@@ -1,0 +1,161 @@
+// c3_dflash2_bench.hip — the Cascade-3 DFlash2 drafter block pass (t_04818eee) on one card of the box:
+// loader shape checks against the drafter GGUF, then ingest of synthetic context rows + the 8-row block, checksum
+// and timing. Usage: c3_dflash2_bench CASCADE_DFLASH2.gguf [iters]
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "c3_dflash2.cuh"
+
+using namespace fnx;
+using namespace fnx::c3d;
+#include "c3_dflash2_ref.inc"
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+    std::fprintf(stderr, "c3_dflash2_bench: %s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_)); std::exit(1); } } while (0)
+
+static uint64_t fnv(const float* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    const unsigned char* b = (const unsigned char*) p;
+    for (size_t i = 0; i < n * 4; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+// selector row of a Q8_0 [vocab][256] table as D2RANK floats (as dflash2.cpp sel_row)
+static void sel_row(const Tensor* t, int id, float* out) {
+    const uint8_t* row = t->data + (size_t) id * t->row_bytes();
+    for (int b = 0; b < D2RANK / 32; ++b) {
+        uint16_t dh;
+        std::memcpy(&dh, row + b * 34, 2);
+        __half h; std::memcpy(&h, &dh, 2);
+        const float d = __half2float(h);
+        for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (float) (int8_t) row[b * 34 + 2 + j];
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { std::fprintf(stderr, "usage: %s drafter.gguf [iters] [target.gguf for the head/selector walk]\n", argv[0]); return 2; }
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 10;
+    const char* target_path = argc > 3 ? argv[3] : nullptr;
+    Gguf g(argv[1]);
+    const D2Meta meta = d2c_check_meta(g);
+    std::printf("meta ok: %d layers, block %d, taps", D2L, D2BLK);
+    for (int k = 0; k < D2TAPS; ++k) std::printf(" %d", meta.taps[k]);
+    std::printf(", N %d FF %d Q %d KV %d, mask %d\n", N, D2FF, D2Q, D2KVD, meta.mask_token);
+    D2Conf conf;
+    conf.eps = meta.eps;
+    conf.rope_base = meta.rope_base;
+    D2Card d;
+    Gguf* gm = nullptr;
+    const Tensor* outw = nullptr;
+    if (target_path) { gm = new Gguf(target_path); outw = &gm->t("output.weight"); }
+    d2c_load(g, 0, d, target_path != nullptr, outw);
+    D2Mat head = d.head;
+    bool head_ok = outw != nullptr && head.rows > 0;
+    std::printf("loaded: gu %d x %d, down %d x %d, kv_all %d x %d, qkv %d x %d, head %d x %d\n", d.gu[0].rows, d.gu[0].cols,
+                d.down[0].rows, d.down[0].cols, d.kv_all.rows, d.kv_all.cols, d.qkv[0].rows, d.qkv[0].cols, head.rows, head.cols);
+    // synthetic inputs: 4 context rows at positions 0..3 (taps), anchor + mask emb rows, block at P = 4
+    uint64_t s = 0x5EEDC3D0ull;
+    auto rnd = [&]() { s += 0x9E3779B97F4A7C15ull; uint64_t z = s; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return (float) (((z ^ (z >> 31)) >> 40) * (1.0 / 16777216.0)) * 2.0f - 1.0f; };
+    const int CT = 4;   // context rows
+    std::vector<float> htap((size_t) CT * N), hemp((size_t) 2 * N);
+    for (auto& v : htap) v = rnd();
+    for (auto& v : hemp) v = rnd();
+    float *d_tap = dnew<float>(d, (size_t) CT * N);
+    CK(cudaMemcpy(d.emb, hemp.data(), hemp.size() * 4, cudaMemcpyHostToDevice));
+    int hpos[2] = {0, 0};
+
+    auto run = [&](bool reset_ring) {
+        if (reset_ring) {
+            CK(cudaMemset(d.kc, 0, (size_t) D2L * D2RING * D2KVD * 2));
+            CK(cudaMemset(d.vc, 0, (size_t) D2L * D2RING * D2KVD * 2));
+            CK(cudaMemset(d.cx, 0, (size_t) MAXT * N * 4));
+            // ingest context rows at positions 0..CT-1 through the 5 fc taps + k/v ring
+            for (int k = 0; k < D2TAPS; ++k) {
+                CK(cudaMemcpy(d_tap, htap.data(), htap.size() * 4, cudaMemcpyHostToDevice));
+                d2_fc(d, d.fck[k], d_tap, CT, k > 0, 0);
+            }
+            hpos[0] = 0;
+            CK(cudaMemcpy(d.ctl, hpos, 8, cudaMemcpyHostToDevice));
+            d2_ingest(conf, d, d.cx, CT, d.ctl, 0);   // k/v at positions 0..CT-1
+        }
+        // block at P = CT
+        hpos[0] = CT; hpos[1] = 0;   // P, vlo
+        CK(cudaMemcpy(d.ctl, hpos, 8, cudaMemcpyHostToDevice));
+        d2c_block(d, conf, 0);
+        CK(cudaDeviceSynchronize());
+    };
+    auto grab = [&]() {
+        std::vector<float> h((size_t) (D2BLK - 1) * N);
+        CK(cudaMemcpy(h.data(), d.hid, h.size() * 4, cudaMemcpyDeviceToHost));
+        return h;
+    };
+    run(true);
+    std::vector<float> y1 = grab();
+    run(true);
+    std::vector<float> y2 = grab();
+    int nbad = 0; float worst = 0;
+    for (size_t i = 0; i < y1.size(); ++i)
+        if (std::memcmp(&y1[i], &y2[i], 4) != 0) { ++nbad; worst = std::max(worst, std::abs(y1[i] - y2[i])); }
+    std::printf("block (T=%d anchor + %d mask, P=%d): hid chk %016llx, repeat mismatches %d (%.3e)\n", D2BLK, D2BLK - 1, CT,
+                (unsigned long long) fnv(y1.data(), y1.size()), nbad, worst);
+    if (head_ok) {
+        std::vector<float> htv((size_t) (D2BLK - 1) * D2K), hgate((size_t) (D2BLK - 1) * D2RANK);
+        std::vector<int> hti((size_t) (D2BLK - 1) * D2K);
+        CK(cudaMemcpy(htv.data(), d.tv, htv.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hti.data(), d.ti, hti.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hgate.data(), d.gout, hgate.size() * 4, cudaMemcpyDeviceToHost));
+        const Tensor* sp = &g.t("selector_predecessor.weight");
+        const Tensor* sn = &g.t("selector_successor.weight");
+        int prev = 1;   // a seed token for the walk's first <A[prev]>
+        std::printf("walk (anchor prev=%d):", prev);
+        for (int e = 0; e < D2BLK - 1; ++e) {
+            float A[D2RANK], B[D2RANK];
+            sel_row(sp, prev, A);
+            const float* gv = hgate.data() + (size_t) e * D2RANK;
+            for (int r = 0; r < D2RANK; ++r) A[r] *= gv[r];
+            std::vector<std::pair<float, int>> cand;
+            for (int k = 0; k < D2K; ++k) {
+                const int tok = hti[((size_t) 0 * D2BLK + e) * D2K + k];
+                if (tok < 0) continue;
+                sel_row(sn, tok, B);
+                float a = 0.0f;
+                for (int r = 0; r < D2RANK; ++r) a += A[r] * B[r];
+                cand.emplace_back(htv[((size_t) 0 * D2BLK + e) * D2K + k] + a, tok);
+            }
+            std::sort(cand.begin(), cand.end(), [](const std::pair<float, int>& x, const std::pair<float, int>& y) {
+                return x.first > y.first || (x.first == y.first && x.second < y.second);
+            });
+            if (cand.empty()) break;
+            std::printf(" [%d]=%d(%.3f, logit %.3f)", e, cand[0].second, cand[0].first, htv[((size_t) 0 * D2BLK + e) * D2K]);
+            prev = cand[0].second;
+        }
+        std::printf("\n");
+    }
+    // double-precision host reference for block row 1 (hid row 0)
+    const std::vector<double> href = h_ref_hid1(g, CT, htap, hemp, conf.eps, conf.rope_base);
+    double worst_e = 0.0, refmax = 0.0;
+    for (int i = 0; i < N; ++i) refmax = std::max(refmax, std::abs(href[(size_t) i]));
+    for (int i = 0; i < N; ++i) worst_e = std::max(worst_e, std::abs((double) y1[(size_t) i] - href[(size_t) i]));
+    const double rel = worst_e / std::max(refmax, 1e-30);
+    std::printf("hid row1 vs fp64 host ref: max abs %.3e, rel %.3e (refmax %.2f) -> %s\n", worst_e, rel, refmax, rel <= 2e-3 ? "PASS" : "FAIL");
+    const bool ref_ok = rel <= 2e-3;
+    // finite check
+    int nnan = 0;
+    for (float v : y1) if (!std::isfinite(v)) ++nnan;
+    std::printf("non-finite hid values: %d / %zu\n", nnan, y1.size());
+
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    run(true);
+    CK(cudaEventRecord(e0));
+    for (int i = 0; i < iters; ++i) run(true);
+    CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+    float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+    std::printf("block pass: %.2f us a block (incl the ingest of %d context rows), %d iters\n", ms * 1000.0 / iters, CT, iters);
+    std::printf("RESULT: %s\n", (nnan == 0 && nbad == 0 && ref_ok) ? "PASS" : "FAIL");
+    return (nnan == 0 && nbad == 0 && ref_ok) ? 0 : 1;
+}

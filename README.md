@@ -15,6 +15,12 @@ across two cards, the experts resident in HBM, the cards' sums meeting in pinned
 | Qwen4-35B-A3B, UD-Q4_K_XL — 32k prompt (NIAH) | **1,450 tok/s** | 125 W | ladder rung: median of 3 reps (1,447–1,453) after 1 warm-up, NIAH prose prompt 32,837 tok (needle 50 %), cold prompt; `tools/bench/prefill_long.py` on main `6d99346`; the curve below — 1,433 on the 2026-12-25 build, 1,136 before the merge |
 | Flash-Next 177B, UD-Q4_K_XL — decode   | **31.2 tok/s**  | 150 W | matched A/B, 2026-12-05                                    |
 | Flash-Next 177B — prefill, 3.8–4.0 K   | **538.7 tok/s** | 150 W | 229.8 tok/s at 1.2–1.5 K                                   |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — decode (G7 protocol) | **61.9 tok/s** | 125 W | branch `c3/geometry` @ `06ceab2` (`c3_serve`, binary `6141366…`; chunk-64 prompt path, grouped-MoE p4, SoA expert rows, device-resident decode step, attention v3 prompt + v2 decode, MoE v2 decode); G7: temp 0.8 seed 1, 128 new tokens, 5 rounds, 3 prompts, 15 requests, per-prompt mean of medians (greedy 64-tok step 75.4 tok/s on the same binary; host sampling ~3.8 ms/token); no MTP; gates partial (`t_caa820ae` done; 512K deferral holder `t_6bc6f22e`) |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — greedy decode, DFlash2 spec (default) | **88.5–95.4 tok/s** ocean (plain 71.5–74.3), **94.3** p32, **97.4–104.9** gen300g96 | 125 W | branch `c3/geometry` (`c3_serve` binary `208caa7f…`); DFlash2 drafter auto-discovered, spec ON by default for greedy (`FNX_C3_SPEC=0` off); verify batches (T=2..8) use weight-shared bitwise-equal dense/shared-expert/logits kernels (bench bitwise=yes all shapes; T=8 dense up to 1.8x, verify 73->57-60 ms); adaptive fallback to plain greedy (severe 3 zero-accept rounds, marginal <25% with accepted>0 at r2, <40% from r4); tokens identical to plain on ocean/p8/p32/gen300/gen300g96/diag/4k; GSM8K-40 md5 `ad55849c…` unchanged; receipt `ref/card_greedy_fast_receipt.md` |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — 4K needle prompt read | **7.35 s** (576.4 tok/s) | 125 W | branch `c3/geometry` @ `a90c9dd` (`c3_serve` binary `1312f317…`; chunk-256 prompt path, pipelined P4/8/12/16 grouped MoE, 32x32-tile prompt GEMM with fast K-quant fill, 2-rows/warp attention v4, parallel mamba conv + pipelined scan, threaded host partial add, pinned xh upload); 4,239-token prompt, answer `crimson-heron-4821` matches the llama.cpp oracle; 15.61 s on `06ceab2` |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — 16k prompt (NIAH) | **529.2 tok/s** | 125 W | ladder rung: median of 3 reps (441.9–442.4) after 1 warm-up, NIAH prose 16,458 tok (needle 50 %), cold prompt; `tools/bench/prefill_long.py` on branch `c3/geometry` @ `a90c9dd` (binary `1312f317…`; 502.3 on `48078f3e`, 442.2 on `14d7f48`, 243.0 on the DFlash2 build, 244.5 on `06ceab2`); median 528.7–530.4, sclk 1146/1116 MHz |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — 32k prompt (NIAH) | **482.5 tok/s** | 125 W | ladder rung: median of 3 reps (399.0–400.1) after 1 warm-up, NIAH prose 32,830 tok (needle 50 %), cold prompt; `tools/bench/prefill_long.py` on branch `c3/geometry` @ `a90c9dd` (binary `1312f317…`; 459.4 on `48078f3e`, 399.0 on `14d7f48`); median 481.9–482.9, sclk 1150/1111 MHz |
+| Nemotron Cascade 3 30B-A3B, Q4_K_M — GSM8K / MMLU 500+500 | **208/500** · **239/500** | 125 W | default build @ `c4b9e74`, INT8 KV, greedy (`ref/c3_accuracy.py`, Cascade GGUF vocab); stream md5 `9bb70197…` · `e189d3e5…`; decode path `FNX_C3_PROMPT=0`: 212/500 · 242/500 (md5 `49f7a5de…` · `b629971a…`); 1,000 requests in 2,764 s / 3,002 s; **75 W cell not run** (cap needs root) |
 
 ### Standard numbers (125 W, 512K depth)
 
@@ -69,10 +75,17 @@ cost per row is linear in context (0.675 ms/row + 0.46 ns per context token) and
 lends 1,751 slots (1.88 GiB a card), the one rung that sits above that line (0.980 vs 0.918 ms/row). A 524k prompt
 therefore reads ~30 % below the 16k peak at 125 W. Record: `queries/mi-scream-prefill-ladder-2026-12-26.md`.
 
-**Supported models are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
+**Supported models on `main` are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
 geometry is **un-supported**: the code is still in the tree and still builds, but nothing here builds, tests or
 measures it, and the row-split geometry has never been validated at its widths — `engine/src/model.hpp` says so
 at the 27B branch.
+
+**Nemotron Cascade 3 30B-A3B** (`C3=1`, `nemotron_h_moe`, the fourth geometry `FNX_C3`) is **in progress on branch
+`c3/geometry`** — engine, component kernel gates, NIAH 4K/16K/32K PASS, prompt attention v3, the 125 W standard
+cells (G7 47.4 tok/s, prefill 16K 131.5 / 32K 127.5 tok/s) and the 500+500 GSM8K/MMLU gate (208/500 · 239/500 at
+125 W) are measured; the 512K NIAH / 512K depth decode cell is deferred (`t_f168ae43`) and the 75 W cap was waived
+by Ken (the gate ran at 125 W). Not merged to `main`. See
+[`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
 
 ## Status
 
@@ -199,6 +212,11 @@ Q35=1 bash build.sh
 # Flash-Next geometry (default)
 bash build.sh
 # -> build-gfx900/mi-scream
+
+# Nemotron Cascade 3 30B-A3B geometry (FNX_C3=1; host loader check first)
+C3=1 bash build.sh
+bash engine/tools/build-c3-serve.sh
+# -> build-gfx900-c3/c3_load_check, build-gfx900-c3/c3_serve
 ```
 
 The Strata and llama.cpp headers are vendored in `third_party/`; a clone is all you need to build.
@@ -208,8 +226,9 @@ One geometry per binary (`engine/src/model.hpp`). The CUDA/P100 path (the `CMake
 
 **Working on the engine?** [`docs/NOTES.md`](docs/NOTES.md) is the engineer's notebook — the invariants that cost
 a build when broken, what "verified" means here, the dead ends, and the harness quirks. It is split per model and
-per GPU: [`docs/NOTES_QWEN4_35B_A3B_GFX900.md`](docs/NOTES_QWEN4_35B_A3B_GFX900.md) and
-[`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md).
+per GPU: [`docs/NOTES_QWEN4_35B_A3B_GFX900.md`](docs/NOTES_QWEN4_35B_A3B_GFX900.md),
+[`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md) and (branch
+`c3/geometry`) [`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
 Every `FNX_*` switch is in [`docs/SWITCHES.md`](docs/SWITCHES.md), a first run in
 [`docs/GUIDE.md`](docs/GUIDE.md), the prefill measurement protocol in
 [`docs/PREFILL-MEASUREMENT.md`](docs/PREFILL-MEASUREMENT.md), the Q8_0 tiling null in

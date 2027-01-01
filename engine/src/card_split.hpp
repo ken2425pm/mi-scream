@@ -91,6 +91,19 @@ static_assert(split_check::matches(split_check::K2Q, split_check::V2Q, split_che
 static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
 static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(5) && !ncard_ok(6) && !ncard_ok(7) && !ncard_ok(9),
               "Qwen4-35B's 16 query heads: 2, 4 and 8 cards");
+#elif FNX_C3
+namespace split_check {
+// Cascade-3 on two cards: Mamba-2 64 heads -> 32 a card (VPK = 1, contiguous), FF 1856 -> 928 each (29 x 32 blocks);
+// attention: 16 Q heads a card, KV head = the card's own (C3-6)
+constexpr int K2C[2][2] = {{0, 32}, {32, 32}};
+constexpr int V2C[2][32] = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31},
+                           {32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63}};
+constexpr int F2C[2][2] = {{0, 928}, {928, 1856}};
+}  // namespace split_check
+static_assert(split_check::matches(split_check::K2C, split_check::V2C, split_check::F2C), "the split rule moves two cards' split (c3)");
+static_assert(split_check::all_sound(), "the split rule breaks for a supported count");
+static_assert(ncard_ok(2) && ncard_ok(4) && ncard_ok(8) && !ncard_ok(3) && !ncard_ok(5) && !ncard_ok(6) && !ncard_ok(7) && !ncard_ok(9),
+              "c3: NQH 32 and NVH 64 admit 2, 4 and 8 cards");
 #else
 static_assert(split_check::matches(split_check::K3, split_check::V3, split_check::F3), "the split rule moves three cards' split");
 static_assert(split_check::matches(split_check::K2, split_check::V2, split_check::F2), "the split rule moves two cards' split");

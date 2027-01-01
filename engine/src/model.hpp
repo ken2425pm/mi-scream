@@ -30,6 +30,12 @@ constexpr int NCARD = FNX_NCARD;
 #if FNX_27B && FNX_Q35
 #error "FNX_27B and FNX_Q35: one model a build"
 #endif
+#ifndef FNX_C3
+#define FNX_C3 0   // 1: Nemotron Cascade 3 30B-A3B (nemotron_h_moe) — the fourth geometry (C3-3)
+#endif
+#if FNX_C3 && (FNX_27B || FNX_Q35)
+#error "FNX_C3 with FNX_27B or FNX_Q35: one model a build"
+#endif
 #if FNX_27B
 // NOT SUPPORTED (Ken, 2026-12-10): this engine ships Qwen4-35B-A3B (Q35=1) and Qwen3.8 Flash-Next (Q35=0).
 // The 27B geometry stays in the tree and still builds, but nothing here builds, tests or measures it, and the
@@ -51,6 +57,26 @@ constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
 constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
 constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
 constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
+#elif FNX_C3
+// Nemotron Cascade 3 30B-A3B (nemotron_h_moe; wiki queries/mi-scream-cascade3-plan-2026-12-28.md): 52 blocks of ONE
+// sublayer each — 23 Mamba-2 (S), 6 NoPE GQA attention (A), 23 MoE (E); plain RMSNorm residual, no hyper-connection.
+// NQH 32 and NVH 64: ncard_ok admits 2, 4 and 8 cards.
+constexpr int N = 2688, HC = 1, D = N;                 // no hyper-connection (HC 1 keeps D = N for shared sizes)
+constexpr int NL = 52, NEXP = 128, TOPK = 6, FF = 1856, FF_SH = 3712;
+constexpr int NKH = 64, NVH = 64, HS = 64;             // Mamba-2: 64 heads (one per dt), head_dim 64, state below
+constexpr int SSM_STATE = 128, SSM_GROUPS = 8, SSM_CONV = 4;
+constexpr int NQH = 32, NKVH = 2, HD = 128, NROT = 0;  // attention: NoPE GQA 32 Q heads / 2 KV heads / 128 (no rotary)
+// the block-kind table, from the GGUF arrays feed_forward_length / attention.head_count_kv: S=Mamba-2, A=attention, E=MoE
+constexpr char C3_KIND[NL + 1] = "SESESAESESESAESESESAESESESAESESESAESESESESAESESESESE";
+constexpr int C3_NSSM = 23, C3_NATTN = 6, C3_NMOE = 23;
+constexpr int c3_count(char k) { int n = 0; for (int l = 0; l < NL; ++l) n += C3_KIND[l] == k; return n; }
+inline bool c3_is_ssm(int l) { return C3_KIND[l] == 'S'; }
+inline bool c3_is_attn(int l) { return C3_KIND[l] == 'A'; }
+inline bool c3_is_moe(int l) { return C3_KIND[l] == 'E'; }
+static_assert(sizeof(C3_KIND) - 1 == NL, "C3_KIND: one letter a block");
+static_assert(c3_count('S') == C3_NSSM && c3_count('A') == C3_NATTN && c3_count('E') == C3_NMOE,
+              "Cascade-3 block table: 23 Mamba-2, 6 attention, 23 MoE");
+static_assert(NKVH == 2, "Cascade-3 attention: 2 KV heads, one per card (C3-6)");
 #else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -66,6 +92,9 @@ constexpr int QSA_HEADS = 4;                             // indexer query heads:
 constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
 #if FNX_Q35
 constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 128;
+#elif FNX_C3
+// Cascade-3 has no PLE table: PLE_LAYER -1 keeps the PLE paths out (PLE_HEADS * PLE_DIM = N holds for shared asserts)
+constexpr int PLE_LAYER = -1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = N / 16;
 #else
 constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
 #endif
@@ -94,7 +123,11 @@ constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");
 
+#if FNX_C3
+inline bool is_attn(int l) { return c3_is_attn(l); }   // the 52-block three-kind table (6 NoPE attention blocks)
+#else
 inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
+#endif
 
 // Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]
 struct Q8S {
