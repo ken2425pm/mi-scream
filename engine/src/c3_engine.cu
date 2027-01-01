@@ -697,9 +697,17 @@ void C3Engine::forward(float* xh, int pos0, int T) {
     if (im.prof) { im.prof_T = T; im.prof_pos0 = pos0; }
     // one block of layer l on one card: the norm input is cd.xn (rmsnorm of cd.x), the partial output is cd.y
     auto block = [&](Impl::Card& cd, const Impl::L& L, int kind, cudaStream_t s, int c, int l) {
+        // verify batches (tok_snap, T = k+1 in 2..8) use the weight-shared dense projection: same per-token
+        // summation order as c3_dense_gemv, weight bytes read once for all T rows
+        const bool wsh = im.tok_snap && T >= 2 && T <= 8;
+        auto dgemv = [&](uint32_t ty, const uint8_t* W, size_t rs, size_t co, int nout, int nin, const float* x, float* y) {
+            // shared-weight wins for the large row counts (bench3: 1.1-1.8x); 128-row attn k/v stay on the base kernel
+            if (wsh && nout >= 512) c3_dense_gemv_shared(ty, W, rs, co, nout, nin, x, y, T, s);
+            else c3_dense_gemv(ty, W, rs, co, nout, nin, x, y, T, s);
+        };
         if (kind == 0) {
             if (ppd) c3_pgemm16(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, C3_MB_DPROJ, N, cd.xn, cd.U, T, 0, s);
-            else c3_dense_gemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U, T, s);
+            else dgemv(T_Q5_1, L.ssmIn, (size_t) N / 32 * 24, 0, C3_MB_DPROJ, N, cd.xn, cd.U);
             float* Sn = nullptr;
             float* CSn = nullptr;
             if (im.tok_snap && T <= 8 && im.d2_ssnap[c] && im.ssm_ord[l] >= 0) {
@@ -709,22 +717,22 @@ void C3Engine::forward(float* xh, int pos0, int T) {
             c3_mamba(cd.U, L.convw, L.convb, L.ssmA, L.ssmD, L.ssmDtb, L.ssmNorm, L.S, L.CS, cd.xbc, cd.ypre, cd.mo,
                      T, im.eps, s, Sn, CSn);
             if (ppd) c3_pgemm16(L.ssmOutType, L.ssmOut, L.ssmOutRow, N, C3_MB_X, cd.mo, cd.y, T, 0, s);
-            else c3_dense_gemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y, T, s);
+            else dgemv(L.ssmOutType, L.ssmOut, L.ssmOutRow, 0, N, C3_MB_X, cd.mo, cd.y);
         } else if (kind == 1) {
             if (ppd) {
                 c3_pgemm16(L.attnQType, L.attnQ, L.attnQRow, 2048, N, cd.xn, cd.q, T, 0, s);
                 c3_pgemm16(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 128, N, cd.xn, cd.kf, T, 0, s);
                 c3_pgemm16(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 128, N, cd.xn, cd.vf, T, 0, s);
             } else {
-                c3_dense_gemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q, T, s);
-                c3_dense_gemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf, T, s);
-                c3_dense_gemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf, T, s);
+                dgemv(L.attnQType, L.attnQ, L.attnQRow, 0, 2048, N, cd.xn, cd.q);
+                dgemv(T_Q8_0, L.attnK, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.kf);
+                dgemv(T_Q8_0, L.attnV, (size_t) N / 32 * 34, 0, 128, N, cd.xn, cd.vf);
             }
             if (T > 1 && im.tok_snap) c3_attn2_rows(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.attn_work, cd.ao, pos0, T, s);
             else if (T > 1) c3_attn4(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.ao, pos0, T, s);
             else c3_attn2(cd.q, cd.kf, cd.vf, L.K, L.KS, L.V, L.VS, cd.attn_work, cd.ao, pos0, T, s);
             if (ppd) c3_pgemm16(T_Q5_K, L.attnOut, L.attnOutRow, N, 2048, cd.ao, cd.y, T, 0, s);
-            else c3_dense_gemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y, T, s);
+            else dgemv(T_Q5_K, L.attnOut, L.attnOutRow, 0, N, 2048, cd.ao, cd.y);
         } else {
             C3MoeW mw;
             mw.router = L.gateInp;
@@ -751,7 +759,7 @@ void C3Engine::forward(float* xh, int pos0, int T) {
                 else c3_moe_prompt_grouped_w(mw, mws, cd.g, cd.xn, cd.y, T, s);
             }
             else if (ppm) c3_moe_prompt(mw, mws, cd.xn, cd.y, T, s);
-            else c3_moe(mw, mws, cd.xn, cd.y, T, s, (void*) cd.st2, (void*) cd.ev0, (void*) cd.ev1);
+            else c3_moe(mw, mws, cd.xn, cd.y, T, s, (void*) cd.st2, (void*) cd.ev0, (void*) cd.ev1, wsh);
         }
     };
     // DFlash2 drafter taps (t_04818eee): the layer input rows at blocks 21/28/35/44/50, then the chunk's ingest
@@ -927,6 +935,7 @@ void C3Engine::logits_multi(const float* xrows, int T, std::vector<float>& out) 
         if (e != cudaSuccess) throw std::runtime_error(dev_err("logits_multi upload", e));
         c3_rmsnorm(cd.x, cd.outNorm, cd.xn, T, im.eps, 0);
         if (T == 1) c3_dense_gemv(T_Q8_0, cd.outW, (size_t) N / 32 * 34, 0, vstep, N, cd.xn, cd.vout, T, 0);
+        else if (T <= 8) c3_dense_gemv_shared(T_Q8_0, cd.outW, (size_t) N / 32 * 34, 0, vstep, N, cd.xn, cd.vout, T, 0);   // verify batch: weight-shared, bitwise == T=1 row
         else c3_pgemm16(T_Q8_0, cd.outW, (size_t) N / 32 * 34, vstep, N, cd.xn, cd.vout, T, 0, 0);   // weights read once per chunk
         e = cudaDeviceSynchronize();
         if (e != cudaSuccess) throw std::runtime_error(dev_err("logits_multi sync", e));

@@ -263,6 +263,124 @@ inline void c3_gemv_v2(const uint8_t* W, size_t expert_stride, const int* sel, c
                                                                            x_by_slot, relu2);
 }
 
+// weight-shared variant for the dense (sel == nullptr) projections at 2 <= T <= 8 (speculative verify batch):
+// same warp-per-row layout, block-bit order, per-token accumulation order and shfl reduction as k_c3_gemv_v2
+// (bitwise equal per token), but each row's weight bytes are decoded once and applied to up to 4 tokens; the
+// input rows are staged in shared in 32-block chunks (chunk c = blocks 32c..32c+31), one barrier per chunk.
+// A T > 4 batch is launched as ceil(T/4) tiles (2 weight reads instead of 8 at T=8).
+template <int TY, int RB>
+__global__ void __launch_bounds__(RB * 32) k_c3_gemv_v2_t(
+        const uint8_t* __restrict__ W, size_t expert_stride, const float* __restrict__ x, float* __restrict__ y,
+        int n_out, int n_in, int T, int relu2) {
+    constexpr int TT = 4;
+    extern __shared__ float sx[];   // [4][32][33] padded x chunk
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int r = (int) blockIdx.x * RB + warp;
+    const int nb = n_in >> 5;
+    float acc[TT];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) acc[t] = 0.0f;
+    const uint8_t* row = W + (size_t) r * (TY == T_Q5_1 ? (size_t) c3_soa_q5_row(nb) : (size_t) c3_soa_q8_row(nb));
+    for (int c0 = 0; c0 * 32 < nb; ++c0) {   // chunk of 32 blocks
+        const int c = c0;
+        const int n = (nb - 32 * c) < 32 ? (nb - 32 * c) : 32;
+        // stage x[t][32c..32c+n-1 blocks] into sx[t][0..n-1][0..31], padded stride 33
+        {
+            const int nf4 = n * 8;
+            const int tot = TT * nf4;
+            for (int i = tid; i < tot; i += RB * 32) {
+                const int t = i / nf4, ri = i - t * nf4;
+                const float4 v = ((const float4*) (x + (size_t) t * n_in + (size_t) c * 1024))[ri];
+                const int e0 = ri * 4, b = e0 >> 5, k = e0 & 31;
+                float* o = sx + (t * 32 + b) * 33 + k;
+                o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w;
+            }
+        }
+        __syncthreads();
+        if (r < n_out && 32 * c + lane < nb) {
+            if constexpr (TY == T_Q5_1) {
+                const int r_ = nb - 32 * c;
+                const int nn = r_ < 32 ? r_ : 32;
+                const int base = 768 * c;
+                uint2 a, q0, q1;
+                __builtin_memcpy(&a, row + base + 8 * lane, 8);
+                const int qoff = base + c3_pad16(8 * nn) + 16 * lane;
+                __builtin_memcpy(&q0, row + qoff, 8);
+                __builtin_memcpy(&q1, row + qoff + 8, 8);
+                const __half2 hdm = *reinterpret_cast<const __half2*>(&a.x);
+                const float dd = __low2float(hdm), mm = __high2float(hdm);
+                const uint32_t qh = a.y;
+                const uint32_t qw[4] = {q0.x, q0.y, q1.x, q1.y};
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const unsigned byte = (qw[j >> 2] >> (8 * (j & 3))) & 0xFFu;
+                    const int qv0 = (int) ((byte & 0x0Fu) | (((qh >> j) & 1u) << 4));
+                    const int qv1 = (int) ((byte >> 4) | (((qh >> (j + 16)) & 1u) << 4));
+                    const float w0 = dd * (float) qv0 + mm, w1 = dd * (float) qv1 + mm;
+#pragma unroll
+                    for (int t = 0; t < TT; ++t)
+                        if (t < T) {
+                            const float* xb = sx + (t * 32 + lane) * 33;
+                            acc[t] += w0 * xb[j] + w1 * xb[j + 16];
+                        }
+                }
+            } else {
+                const int r_ = nb - 32 * c;
+                const int nn = r_ < 32 ? r_ : 32;
+                const int base = 1088 * c;
+                const float dd = __half2float(*reinterpret_cast<const __half*>(row + base + 2 * lane));
+                const int qoff = base + c3_pad16(2 * nn) + 32 * lane;
+                uint4 qa, qb;
+                __builtin_memcpy(&qa, row + qoff, 16);
+                __builtin_memcpy(&qb, row + qoff + 16, 16);
+                const uint32_t qw[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const uint32_t wv = (qw[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
+                    const int q0 = (int) (int8_t) (wv & 0xFFu), q1 = (int) (int8_t) (wv >> 8);
+                    const float w0 = dd * (float) q0, w1 = dd * (float) q1;
+#pragma unroll
+                    for (int t = 0; t < TT; ++t)
+                        if (t < T) {
+                            const float* xb = sx + (t * 32 + lane) * 33;
+                            acc[t] += w0 * xb[2 * j];
+                            acc[t] += w1 * xb[2 * j + 1];
+                        }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < TT; ++t)
+        if (t < T) {
+#pragma unroll
+            for (int o = 16; o; o >>= 1) acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], o);
+        }
+    if (lane == 0 && r < n_out) {
+#pragma unroll
+        for (int t = 0; t < TT; ++t)
+            if (t < T) {
+                float v2 = acc[t];
+                if (relu2) { const float v = v2 > 0.0f ? v2 : 0.0f; v2 = v * v; }
+                y[(size_t) t * n_out + r] = v2;
+            }
+    }
+}
+
+template <int TY>
+inline void c3_gemv_v2_shared(const uint8_t* W, const float* x, float* y, int n_out, int n_in, int T, int relu2, void* st) {
+    cudaStream_t s = (cudaStream_t) st;
+    constexpr int RB = C3_GEMV_RB;
+    const dim3 g((unsigned) ((n_out + RB - 1) / RB));
+    const size_t shmem = (size_t) 4 * 32 * 33 * 4;   // 4-token tile staging (17 KB)
+    for (int t0 = 0; t0 < T; t0 += 4) {
+        const int tn = (T - t0) < 4 ? (T - t0) : 4;
+        k_c3_gemv_v2_t<TY, RB><<<g, RB * 32, shmem, s>>>(W, 0, x + (size_t) t0 * n_in, y + (size_t) t0 * n_out,
+                                                         n_out, n_in, tn, relu2);
+    }
+}
+
 // relu(x)^2, in place over n floats
 __global__ void __launch_bounds__(256) k_c3_relu2(float* __restrict__ y, size_t n) {
     const size_t i = (size_t) blockIdx.x * 256 + (size_t) threadIdx.x;
@@ -313,15 +431,21 @@ struct C3MoeWs {
 // st_sh/ev0/ev1 (optional, t_71b32e2b): the shared expert runs on a second stream beside the routed path:
 // ev0 (recorded on st) orders x before the shared work, ev1 (recorded on st_sh after sh_down) gates moe_sum.
 inline void c3_moe(const C3MoeW& w, const C3MoeWs& ws, const float* x, float* y, int T, void* st,
-                   void* st_sh = nullptr, void* ev0 = nullptr, void* ev1 = nullptr) {
+                   void* st_sh = nullptr, void* ev0 = nullptr, void* ev1 = nullptr, bool wsh = false) {
     cudaStream_t s = (cudaStream_t) st;
     const bool sev = st_sh != nullptr && ev0 != nullptr && ev1 != nullptr;
+    // wsh: speculative verify batch (2..8 rows) -> weight-shared shared-expert path (bitwise equal per token)
     if (sev) {
         cudaStream_t s2 = (cudaStream_t) st_sh;
         cudaEventRecord((cudaEvent_t) ev0, s);
         cudaStreamWaitEvent(s2, (cudaEvent_t) ev0, 0);
-        c3_gemv_v2<T_Q8_0>(w.sh_up, 0, nullptr, x, ws.sh_up_out, C3_MO_SH, N, T, 0, 1, st_sh);
-        c3_gemv_v2<T_Q8_0>(w.sh_down, 0, nullptr, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, T, 0, 0, st_sh);
+        if (wsh && T >= 2 && T <= 8) {
+            c3_gemv_v2_shared<T_Q8_0>(w.sh_up, x, ws.sh_up_out, C3_MO_SH, N, T, 1, st_sh);
+            c3_gemv_v2_shared<T_Q8_0>(w.sh_down, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, T, 0, st_sh);
+        } else {
+            c3_gemv_v2<T_Q8_0>(w.sh_up, 0, nullptr, x, ws.sh_up_out, C3_MO_SH, N, T, 0, 1, st_sh);
+            c3_gemv_v2<T_Q8_0>(w.sh_down, 0, nullptr, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, T, 0, 0, st_sh);
+        }
         cudaEventRecord((cudaEvent_t) ev1, s2);
     }
     k_c3_router_logits<<<dim3(NEXP, (unsigned) T), 256, 0, s>>>(w.router, x, ws.logits, T);
@@ -336,8 +460,13 @@ inline void c3_moe(const C3MoeW& w, const C3MoeWs& ws, const float* x, float* y,
         cudaStreamWaitEvent(s, (cudaEvent_t) ev1, 0);
     } else {
         // shared expert: Q8_0 up (1856 rows a card, relu2 folded) -> Q8_0 down (1856 input columns)
-        c3_gemv_v2<T_Q8_0>(w.sh_up, 0, nullptr, x, ws.sh_up_out, C3_MO_SH, N, T, 0, 1, s);
-        c3_gemv_v2<T_Q8_0>(w.sh_down, 0, nullptr, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, T, 0, 0, s);
+        if (wsh && T >= 2 && T <= 8) {
+            c3_gemv_v2_shared<T_Q8_0>(w.sh_up, x, ws.sh_up_out, C3_MO_SH, N, T, 1, s);
+            c3_gemv_v2_shared<T_Q8_0>(w.sh_down, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, T, 0, s);
+        } else {
+            c3_gemv_v2<T_Q8_0>(w.sh_up, 0, nullptr, x, ws.sh_up_out, C3_MO_SH, N, T, 0, 1, s);
+            c3_gemv_v2<T_Q8_0>(w.sh_down, 0, nullptr, ws.sh_up_out, ws.sh_out, N, C3_MO_SH, T, 0, 0, s);
+        }
     }
     k_c3_moe_sum<<<dim3((N + 255) / 256, (unsigned) T), 256, 0, s>>>(ws.wt, ws.dn_out, ws.sh_out, y, T);
 }

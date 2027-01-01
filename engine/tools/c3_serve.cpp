@@ -207,6 +207,7 @@ int main(int argc, char** argv) {
                     bool done = false;
                     bool use_spec = true;
                     int draft_k = 7;
+                    const bool sdbg = std::getenv("FNX_C3_SPECDBG") != nullptr;
                     if (const char* dk = std::getenv("FNX_C3_DRAFT_K"); dk && dk[0]) draft_k = std::atoi(dk);
                     if (draft_k < 1) draft_k = 1;
                     if (draft_k > 7) draft_k = 7;
@@ -214,12 +215,15 @@ int main(int argc, char** argv) {
                         int tok = argmax_row(lg.data());
                         if (tok == eos) { finish = "stop"; break; }
                         std::vector<int> drafts;
+                        const double t0 = now_ms();
                         if (use_spec) eng.d2_draft(tok, pos, draft_k, drafts);
+                        const double tdraft = now_ms() - t0;
                         int m = 0;
                         if (use_spec && !drafts.empty()) {
                             const int k = (int) drafts.size();
                             ++sp_rounds;
                             sp_drafted += k;
+                            const double t1 = now_ms();
                             std::vector<int> btoks;
                             btoks.reserve((size_t) k + 1);
                             btoks.push_back(tok);
@@ -229,10 +233,14 @@ int main(int argc, char** argv) {
                             eng.forward(xh_d, pos, k + 1);
                             eng.tok_snap_en(false);
                             eng.logits_multi(xh_d, k + 1, lgm);
+                            const double t2 = now_ms();
                             for (int r = 0; r < k; ++r) {
                                 const int c = argmax_row(&lgm[(size_t) r * (size_t) V]);
                                 if (c == drafts[(size_t) r]) ++m; else break;
                             }
+                            if (sdbg)
+                                std::fprintf(stderr, "specdbg r=%ld pos=%d k=%d m=%d draft=%.2fms verify=%.2fms host=%.2fms\n",
+                                             sp_rounds, pos, k, m, tdraft, t2 - t1, now_ms() - t2);
                             if (m < k) {
                                 // mismatch at draft m: roll back the Mamba states to the per-token snapshot after
                                 // anchor + m drafts (index m); lgm row m is the logits at that state
@@ -241,8 +249,9 @@ int main(int argc, char** argv) {
                             sp_accepted += m;
                             if (use_spec) {
                                 const bool severe = sp_rounds >= 3 && sp_accepted == 0 && sp_drafted >= 21;
+                                const bool marginal = sp_rounds >= 2 && sp_accepted > 0 && sp_accepted * 4 < sp_drafted;   // early positive but < 25 %
                                 const bool low = sp_rounds >= 4 && sp_accepted * 10 < sp_drafted * 4;   // < 40 % acceptance
-                                if (severe || low) {
+                                if (severe || marginal || low) {
                                     use_spec = false;   // plain greedy for the rest of this request
                                     sp_fallback = true;
                                 }

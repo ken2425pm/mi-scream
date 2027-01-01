@@ -194,6 +194,32 @@ int main(int argc, char** argv) {
         std::printf("%-12s ty=%2u %6dx%-4d stride %5zu off %4zu | chk T1 %016llx T16 %016llx all-stable %d | fp64 T1 %.2e T4 %.2e | T=1 %8.1f us  T=16 %8.1f us (%.1f us/tok)\n",
                     sp.name, sp.ty, sp.n_out, sp.n_in, sp.row_stride, sp.col_off,
                     (unsigned long long) chk[0], (unsigned long long) chk[TMAX - 1], (int) stable, e1, e4, t1, t16, t16 / TMAX);
+        // weight-shared dense gemv (2..8 rows): bitwise match vs the per-token kernel and T=8 timing
+        bool sh_eq = true;
+        for (int T : {2, 3, 4, 5, 6, 7, 8}) {
+            c3_dense_gemv_shared(sp.ty, dW, sp.row_stride, sp.col_off, sp.n_out, sp.n_in, dX, dY, T, 0);
+            CK(cudaDeviceSynchronize());
+            std::vector<float> hy((size_t) T * sp.n_out);
+            CK(cudaMemcpy(hy.data(), dY, hy.size() * 4, cudaMemcpyDeviceToHost));
+            if (fnv(hy.data(), hy.size()) != chk[(size_t) (T - 1)]) sh_eq = false;
+        }
+        if (!sh_eq) pass = false;
+        auto time_shared = [&](int T, int it) {
+            c3_dense_gemv_shared(sp.ty, dW, sp.row_stride, sp.col_off, sp.n_out, sp.n_in, dX, dY, T, 0);
+            CK(cudaDeviceSynchronize());
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+            CK(cudaEventRecord(e0));
+            for (int i = 0; i < it; ++i) c3_dense_gemv_shared(sp.ty, dW, sp.row_stride, sp.col_off, sp.n_out, sp.n_in, dX, dY, T, 0);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+            return ms * 1000.0 / it;
+        };
+        const double tb8 = time_it(8, iters / 2 + 1), ts8 = time_shared(8, iters / 2 + 1);
+        std::printf("  shared T=8: base %8.1f us  shared %8.1f us  (%.2fx) bitwise=%s\n", tb8, ts8, tb8 / ts8,
+                    sh_eq ? "yes" : "NO");
         CK(cudaFree(dW)); CK(cudaFree(dY));
     }
     // per-token dense accounting (T=1 call cost x reads a token)
