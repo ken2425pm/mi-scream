@@ -284,6 +284,20 @@ __global__ void __launch_bounds__(64) k_pa_value(const int8_t* __restrict__ vq, 
             sc = __half2float(__ushort_as_half(__ldg(vs + sscale[cl] + gi)));
         };
         int cl = 0;
+        for (; cl + 8 <= n_here; cl += 8) {
+            uint32_t k0, k1, k2, k3, k4, k5, k6, k7;
+            float s0, s1, s2, s3, s4, s5, s6, s7;
+            vld(cl, k0, s0); vld(cl + 1, k1, s1); vld(cl + 2, k2, s2); vld(cl + 3, k3, s3);
+            vld(cl + 4, k4, s4); vld(cl + 5, k5, s5); vld(cl + 6, k6, s6); vld(cl + 7, k7, s7);
+            fold4(cl, k0, s0);
+            fold4(cl + 1, k1, s1);
+            fold4(cl + 2, k2, s2);
+            fold4(cl + 3, k3, s3);
+            fold4(cl + 4, k4, s4);
+            fold4(cl + 5, k5, s5);
+            fold4(cl + 6, k6, s6);
+            fold4(cl + 7, k7, s7);
+        }
         for (; cl + 4 <= n_here; cl += 4) {
             uint32_t k0, k1, k2, k3;
             float s0, s1, s2, s3;
