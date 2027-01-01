@@ -9,6 +9,31 @@
 | **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (stage-3+4 binary `6141366…`, code `06ceab2`; DFlash2 drafter in scratch build `build-gfx900-c3-d2` binary `11963e0…`, code `93bce81`; before it stage-2 `7e3057e3…` / `5d0d097`, MoE-v2 `15e5c07e…` / `54bc624`, v3 `b216fb1b…` / `afe14d3`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 (`t_9d5f19bd`) and MoE v2 decode + grouped grow v2 (`t_71b32e2b` stage 1) landed; gates complete except the 512K NIAH / 512K depth decode cell, deferred by Ken 2026-12-29 (`t_f168ae43`); the 75 W cap was waived by Ken 2026-12-29 (the 500+500 gate is the 125 W run: gsm8k 208/500, mmlu 239/500). C3-11 and C3-12 done; not merged to `main`, not pushed. |
 | **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
+### Greedy decode speed (2026-12-31 evening, t_greedy_fast; receipt ref/card_greedy_fast_receipt.md)
+
+- Baseline `066c03d5` per round (ocean greedy): draft 10-12 ms, verify 73-84 ms, host 0.5-1.3 ms. Verify = embed + T=8 forward
+  (~53 ms prof: S 21 / A 7 / E 25) + `logits_multi` via `c3_pgemm16` on the 65536-row output head (~20 ms at T=8) + 4 MB host
+  copy/argmax. The decode-identical verify kernels read weight rows once per token (grid.y = T): ~8.6 GB/card dense weights per
+  T=8 round.
+- Weight-shared verify kernels (bitwise equal per token, bench `c3_dense_bench` checks T=2..8 bitwise yes on every shape):
+  `c3_dense_gemv_shared` — Q8_0 uses `k_c3_dense_gemv_t` (RB=4 warps/block, hoisted x pointers, 1.6-1.8x at T=8), Q5_1/Q4_K/
+  Q5_K use `k_c3_dense_gemv_s` (RB=8, 4-token tiles, x staged in 17 KB shared, 1.2-1.5x); engine uses it for `tok_snap &&
+  2<=T<=8 && n_out>=512`. `c3_gemv_v2_shared` (`k_c3_gemv_v2_t`, SoA layout preserved) covers the shared-expert Q8_0 up/down
+  in `c3_moe(..., wsh)`. `logits_multi` T<=8 uses the weight-shared dense kernel instead of `c3_pgemm16`.
+- Gate lessons: one-warp-per-block shared kernels were 0.08-0.26x slower (occupancy: 32-thread blocks cap at 16 blocks/CU;
+  and per-j x pointer recompute inside the t loop) — use RB warps/block and hoist x pointers outside the j loop. Shared-x
+  staging helps Q5_1/Q4_K/Q5_K but hurts Q8_0 at these sizes (dispatch by quant type). 128-row attn k/v stay on the base kernel.
+- Fallback probe rule: `severe` = 0 accepted through round 3 (keeps the 1-token ocean prompt: 0/7 r1-2 then 7/7, 85.7 %; `diag`
+  and 4k needle fall back at r3); `marginal` = r>=2, accepted>0, accepted/drafted <25 % (p8 2/14 falls back at r2); `low` = <40 %
+  from r4. `FNX_C3_SPECDBG=1` prints per-round draft/verify/host ms and m.
+- Results (125 W, paired default vs FNX_C3_SPEC=0, tokens identical every pair): ocean 71.5-74.3 plain -> 88.5-95.4 spec (+19-28 %; d3f
+  95.4, verify 57-60 ms) vs 79.2 before; p32 (97.8 %) 94.3; gen300g96 (100 %) 97.4-104.9 vs 72.4 plain; p8 fallback r2 65.6 vs 72.3; diag 56.1 vs 72.6;
+  4k 10-token answer 21.5-26.8 vs 70.7 plain. GSM8K-40 default 13/40 md5 `ad55849c…` unchanged. Draft_k: k=7 best (ocean 78.9,
+  k=6 79.6, k=5 69.4, k=3 70.3). After change per round: draft ~10.3-10.7 ms, verify 57-60 ms (ocean) / ~64 ms (300-token), host ~1.2 ms.
+- Next levers: drafter `k_d2_gemv` (head 65536x2688 Q8/card; uncoalesced per-row-thread loads) ~10.4 ms/round; verify S 25 ms
+  (ssm dense ~18 + mamba scan T=8 + token snapshots), E 21 ms (routed experts grid.y=T); device argmax for logits_multi;
+  cheaper probe rounds for low-acceptance prompts.
+
 ## Geometry (measured from the GGUF header: `gguf_facts.out` beside the plan)
 
 - **52 blocks, one sublayer each** (pattern `SESESAESESESAESESESAESESESAESESESAESESESESAESESESESE`):
