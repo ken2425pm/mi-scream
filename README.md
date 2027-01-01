@@ -187,6 +187,8 @@ stdin protocol:
 | `perf.sh --exe <bin>` | G7 generation (15 requests, temp 0.8 seed 1, 128 tokens) and prefill at 100 / 1k / 4k | ~5 min |
 | `prefill_long.py --exe <bin> [--lengths 4096,16384,32768] [--warmup 1] [--reps 3]` | the prefill cell: the NIAH prose prompt (needle 50 %; 4,167 tok at 4k, 32,837 tok at 32k), a length ladder in one engine load, 1 warm-up rep discarded + 3 counted reps per length, median + range + n; records caps, sclk, VRAM, env, `reused` | ~6 min at 32k |
 | `accuracy.sh --exe <bin> --sets gsm8k,mmlu` | the 500-item sets, scored against the dataset key | ~65 min |
+| `sanity.sh --exe <bin>` | the guarded short accuracy sanity (20+20 gsm8k+mmlu on one load, replaces the 50+50 short check); checks the engine binary (path, sha256) and the GGUF (path, arch, size, fingerprint) against its `EXPECT_*` pins and exits 3 on a mismatch | ~2 min |
+| `llamacpp_crossref.sh` | the llama.cpp cross-reference for the same 500+500 sets: same prompts, `max_new`, extraction and dataset keys through `llama-server`'s raw `/completion` (temperature 0), with the same engine/model `EXPECT_*` pins (`--server-args` sets the placement; F16 KV by default — KV type is part of the number) | one load |
 | `trace.sh --exe <bin>` | kernel time by family through `rocprofv3` (`--window-ms` restricts to the last N ms of dispatch, `--from-db` re-aggregates a finished trace); writes a `report.html` — see [`docs/gfx900-profiling.md`](docs/gfx900-profiling.md) | one load |
 | `niah.py --exe <bin> --lengths 131072,262144,524288 --depths 0,20,50,80,100 [--hop 1\|3]` | needle-in-a-haystack retrieval at depth, scored on the returned token ids — see [`docs/NIAH-LONG-CONTEXT.md`](docs/NIAH-LONG-CONTEXT.md) | one load per length |
 
