@@ -6,7 +6,7 @@
 | **GPU** | 2 × AMD Radeon Instinct **MI-25** (Vega10, **gfx900**), 16 GB HBM2 each |
 | **Build** | `C3=1 bash build.sh` (host loader check) then `bash engine/tools/build-c3-serve.sh` → `build-gfx900-c3/c3_serve` |
 | **Geometry** | `FNX_C3`: `N=2688, NL=52, NEXP=128, TOPK=6, FF=1856, FF_SH=3712`; Mamba-2 `64 heads x 64 x state 128` / 8 groups / conv 4; NoPE GQA `32 Q / 2 KV / 128` |
-| **Status** | **in progress, branch `c3/geometry`** — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (stage-3+4 binary `6141366…`, code `06ceab2`; DFlash2 drafter in scratch build `build-gfx900-c3-d2` binary `11963e0…`, code `93bce81`; before it stage-2 `7e3057e3…` / `5d0d097`, MoE-v2 `15e5c07e…` / `54bc624`, v3 `b216fb1b…` / `afe14d3`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 (`t_9d5f19bd`) and MoE v2 decode + grouped grow v2 (`t_71b32e2b` stage 1) landed; gates complete except the 512K NIAH / 512K depth decode cell, deferred by Ken 2026-12-29 (`t_f168ae43`); the 75 W cap was waived by Ken 2026-12-29 (the 500+500 gate is the 125 W run: gsm8k 208/500, mmlu 239/500). C3-11 and C3-12 done; not merged to `main`, not pushed. |
+| **Status** | **merged into `main` 2026-12-31** (merge commit `294955a`, branch `c3/geometry` @ `011ad23`; merged-tree gate `ref/c3_merged_gate.log`, binary `0b023386…`) — oracle, component kernels, load/serve, 4K/16K/32K NIAH gates and the 125 W cells are measured (stage-3+4 binary `6141366…`, code `06ceab2`; DFlash2 drafter in scratch build `build-gfx900-c3-d2` binary `11963e0…`, code `93bce81`; before it stage-2 `7e3057e3…` / `5d0d097`, MoE-v2 `15e5c07e…` / `54bc624`, v3 `b216fb1b…` / `afe14d3`); 16K prompt answer matches the llama.cpp oracle; prompt attention v3 (`t_9d5f19bd`) and MoE v2 decode + grouped grow v2 (`t_71b32e2b` stage 1) landed; gates complete except the 512K NIAH / 512K depth decode cell, deferred by Ken 2026-12-29 (`t_f168ae43`); the 75 W cap was waived by Ken 2026-12-29 (the 500+500 gate is the 125 W run: gsm8k 208/500, mmlu 239/500). C3-11 and C3-12 done; not merged to `main`, not pushed. |
 | **Also see** | [NOTES.md](NOTES.md), the plan `queries/mi-scream-cascade3-plan-2026-12-28.md` in the wiki, and the template [NOTES_QWEN4_35B_A3B_GFX900.md](NOTES_QWEN4_35B_A3B_GFX900.md) |
 
 ### Greedy decode speed (2026-12-31 evening, t_greedy_fast; receipt ref/card_greedy_fast_receipt.md)
@@ -180,8 +180,11 @@ Engine gates (`c3_serve`, both cards under `gpu-lease`):
 
 Cap: **125 W per card** (the gpu-lease card cap; no lower cap applied in these runs). Final binary:
 `build-gfx900-c3/c3_serve` sha256 `b216fb1b113e79a16faa41a38c13568c109b462927b7a6619a5004189d8f851b`, built from code
-`afe14d3` on `c3/geometry` (worktree `/media/ken/data/scratch/mi-scream-c3`): chunk-64 prompt path, grouped-MoE
-default, prompt attention v3 + decode attention v2 split-K, async two-card. Rows below name the earlier binaries
+`afe14d3` on `c3/geometry` (worktree `/media/ken/data/scratch/mi-scream-c3`, merged into `main` 2026-12-31 in merge
+`294955a`): chunk-64 prompt path, grouped-MoE default, prompt attention v3 + decode attention v2 split-K, async two-card.
+The later prefill rounds 1–4 and greedy/DFlash2 sections above carry the current cells (16K 529.2 / 32K 482.5 tok/s;
+greedy spec ocean 95.4 / gen300g96 104.9 tok/s); merged-tree gate `ref/c3_merged_gate.log`: tokens equal to plain and
+branch d3f (ocean, gen300g96; 4k equal to the dsh3 gate stream), GSM8K-40 13/40 md5 `ad55849c…`. Rows below name the earlier binaries
 where they were measured on them: `176b1e74…` (code `c4b9e74`, pre-v3) and `99b70511…` (git `442082b`,
 pre-grouped-default/attention v2).
 

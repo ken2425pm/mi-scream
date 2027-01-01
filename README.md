@@ -75,16 +75,20 @@ cost per row is linear in context (0.675 ms/row + 0.46 ns per context token) and
 lends 1,751 slots (1.88 GiB a card), the one rung that sits above that line (0.980 vs 0.918 ms/row). A 524k prompt
 therefore reads ~30 % below the 16k peak at 125 W. Record: `queries/mi-scream-prefill-ladder-2026-12-26.md`.
 
-**Supported models on `main` are exactly two:** Qwen4-35B-A3B (`Q35=1`) and Qwen3.8 Flash-Next (`Q35=0`). The 27B
+**Supported models on `main` are three:** Qwen4-35B-A3B (`Q35=1`), Qwen3.8 Flash-Next (`Q35=0`) and Nemotron Cascade 3
+30B-A3B (`C3=1`). The 27B
 geometry is **un-supported**: the code is still in the tree and still builds, but nothing here builds, tests or
 measures it, and the row-split geometry has never been validated at its widths — `engine/src/model.hpp` says so
 at the 27B branch.
 
-**Nemotron Cascade 3 30B-A3B** (`C3=1`, `nemotron_h_moe`, the fourth geometry `FNX_C3`) is **in progress on branch
-`c3/geometry`** — engine, component kernel gates, NIAH 4K/16K/32K PASS, prompt attention v3, the 125 W standard
-cells (G7 47.4 tok/s, prefill 16K 131.5 / 32K 127.5 tok/s) and the 500+500 GSM8K/MMLU gate (208/500 · 239/500 at
-125 W) are measured; the 512K NIAH / 512K depth decode cell is deferred (`t_f168ae43`) and the 75 W cap was waived
-by Ken (the gate ran at 125 W). Not merged to `main`. See
+**Nemotron Cascade 3 30B-A3B** (`C3=1`, `nemotron_h_moe`, the geometry `FNX_C3`) — merged into `main` on 2026-12-31
+(merge commit `294955a` from branch `c3/geometry` @ `011ad23`): engine, component kernel gates, NIAH 4K/16K/32K PASS,
+prefill rounds 1–4 (16K **529.2** / 32K **482.5** tok/s, 4K needle 7.35 s, filler 459/582/578, G7 60.93), greedy decode
+with DFlash2 speculative default (ocean **95.4** ts 74.3 plain, p32 94.3, gen300g96 **104.9** at 100 % acceptance;
+tokens identical to plain greedy on all gates), and the 500+500 GSM8K/MMLU gate (208/500 · 239/500 at 125 W) are
+measured; the 512K NIAH / 512K depth decode cell is deferred (`t_6bc6f22e`) and the 75 W cap was waived by Ken (the gate
+ran at 125 W). Merged-tree gate: tokens equal to branch d3f on ocean/gen300g96/4k, GSM8K-40 md5 `ad55849c…`
+(`ref/c3_merged_gate.log`, binary `0b023386…`). See
 [`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
 
 ## Status
@@ -227,8 +231,8 @@ One geometry per binary (`engine/src/model.hpp`). The CUDA/P100 path (the `CMake
 **Working on the engine?** [`docs/NOTES.md`](docs/NOTES.md) is the engineer's notebook — the invariants that cost
 a build when broken, what "verified" means here, the dead ends, and the harness quirks. It is split per model and
 per GPU: [`docs/NOTES_QWEN4_35B_A3B_GFX900.md`](docs/NOTES_QWEN4_35B_A3B_GFX900.md),
-[`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md) and (branch
-`c3/geometry`) [`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
+[`docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md`](docs/NOTES_QWEN3_8_FLASH_NEXT_177B_GFX900.md) and
+[`docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md`](docs/NOTES_NEMOTRON_CASCADE_3_30B_A3B_GFX900.md).
 Every `FNX_*` switch is in [`docs/SWITCHES.md`](docs/SWITCHES.md), a first run in
 [`docs/GUIDE.md`](docs/GUIDE.md), the prefill measurement protocol in
 [`docs/PREFILL-MEASUREMENT.md`](docs/PREFILL-MEASUREMENT.md), the Q8_0 tiling null in
