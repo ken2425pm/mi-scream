@@ -585,9 +585,10 @@ struct Engine::Pf {
     float* scores;                    // QSA scores of a group's rows
     int qsa_pf_rows = 256;            // a group's rows for QSA's block selection (FNX_PF_QSA_ROWS, a multiple of MAXT)
     // FNX_PF_SEL_SPLIT=1: each card scores and selects half of a group's rows for both cards; the other card's blocks go to its mailbox
-    // (pinned host rows, two sets by tag parity: smb this card's, snmb the other card's). From FNX_PF_SEL_SPLIT_MIN positions on (default 131072)
+    // (pinned host rows, two sets by tag parity: smb this card's, snmb the other card's). From FNX_PF_SEL_SPLIT_MIN positions on (default 16384,
+    // goal t_23afd7e9: 32K read 1464.9 -> 1475.4 at 125/125 W, +0.7 %; neutral at 16K)
     bool sel_split = false;
-    int sel_min = 131072;
+    int sel_min = 16384;
     unsigned sel_seq = 0;
     unsigned long long *smb[2] = {}, *snmb[2] = {};
     int *sfull = nullptr, *snfull = nullptr;
@@ -1280,7 +1281,7 @@ void Engine::prefill_alloc() {
         pf_carve = pf_lend_ ? &pf_ranges_[(size_t) c] : nullptr;
         Pf* p = new Pf;
         p->sel_split = NCARD == 2 && env_int("FNX_PF_SEL_SPLIT", 1) != 0;   // default on (524k A/B, goal t_23afd7e9); FNX_PF_SEL_SPLIT=0 turns it off
-        p->sel_min = (int) env_int("FNX_PF_SEL_SPLIT_MIN", 131072);
+        p->sel_min = (int) env_int("FNX_PF_SEL_SPLIT_MIN", 16384);
         if (p->sel_split && c == 0) std::fprintf(stderr, "fnx: FNX_PF_SEL_SPLIT: prompt groups' QSA selection halved between the cards from %d positions on\n", p->sel_min);
         ckb(cublasCreate(&p->blas), "create");
         {
